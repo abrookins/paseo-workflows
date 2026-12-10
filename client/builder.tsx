@@ -1,0 +1,132 @@
+import { usePaseo, useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { HtmlFrame, Loading, type HtmlFrameHandle } from "@getpaseo/plugin/client/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
+import { Text, View } from "react-native";
+import { z } from "zod";
+import { getRun, getRunLog, listRunHistory, listWorkflows, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
+import { runOptionsSchema } from "../shared/run";
+import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
+import { editorHtml } from "./editor.generated";
+
+export const builderParams = z.object({ workflowId: z.string().optional(), agentId: z.string().optional() });
+const incoming = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("workflow.ready") }),
+  z.object({ type: z.literal("workflow.save"), workflow: workflowSchema }),
+  z.object({ type: z.literal("run.agents") }),
+  z.object({ type: z.literal("run.get"), agentId: z.string().max(128) }),
+  z.object({ type: z.literal("run.start"), options: runOptionsSchema }),
+  z.object({ type: z.literal("run.stop"), agentId: z.string().max(128), id: z.string().max(128) }),
+  listRunHistory.input.omit({ workflowId: true }).extend({ type: z.literal("history.list") }),
+  getRunLog.input.omit({ workflowId: true }).extend({ type: z.literal("history.log") }),
+]);
+
+export function useWorkflows(hostId: string) {
+  const list = useRpc(listWorkflows);
+  return useQuery({ queryKey: ["workflows", hostId], queryFn: () => list({}), refetchOnMount: "always" });
+}
+
+export function Builder({ host, theme, params, workspaceId }: Pick<PluginScreenProps, "host" | "theme"> & {
+  params: z.infer<typeof builderParams>; workspaceId?: string;
+}) {
+  const workflows = useWorkflows(host.id);
+  if (workflows.isPending) return <Loading />;
+  if (!HtmlFrame || !workflows.data) {
+    const message = !HtmlFrame ? "Update the Paseo app to open the workflow builder." : "Could not load workflows.";
+    return <View style={{ flex: 1, padding: 24, backgroundColor: theme.colors.surface0 }}>
+      <Text style={{ color: theme.colors.foreground }}>{message}</Text>
+    </View>;
+  }
+  return <Editor key={`${params.workflowId ?? "default"}/${params.agentId ?? ""}`} definitions={workflows.data}
+    workflowId={params.workflowId} theme={theme} workspaceId={workspaceId} preferredAgent={params.agentId} />;
+}
+
+function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent }: {
+  definitions: Workflow[];
+  workflowId?: string; workspaceId?: string; preferredAgent?: string;
+  theme: PluginScreenProps["theme"];
+}) {
+  const frame = useRef<HtmlFrameHandle>(null);
+  const client = usePaseo();
+  const queryClient = useQueryClient();
+  const save = useRpc(saveWorkflow);
+  const run = useRpc(startWorkflow);
+  const lookup = useRpc(getRun);
+  const stop = useRpc(stopRun);
+  const listHistory = useRpc(listRunHistory);
+  const readLog = useRpc(getRunLog);
+  const [error, setError] = useState("");
+  const [initial] = useState(() => {
+    const existing = workflowId ? definitions.find(({ id }) => id === workflowId) : definitions[0];
+    const id = workflowId ?? "evidence-loop";
+    return { workflow: existing ?? createWorkflow(id, "Untitled workflow"), isNew: !existing };
+  });
+  const baseline = useRef(initial.isNew ? null : initial.workflow);
+  const saving = useRef(false);
+
+  return <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    {error !== "" && <Text accessibilityRole="alert" style={{ padding: 12, color: theme.colors.foreground }}>{error}</Text>}
+    <HtmlFrame
+      ref={frame} fill html={editorHtml} testID={`workflows-builder-${initial.workflow.id}`}
+      onError={({ message }) => setError(message)}
+      onMessage={async (value) => {
+        const { data } = incoming.safeParse(value);
+        if (!data) return;
+        if (data.type === "workflow.ready") {
+          frame.current?.postMessage({ type: "workflow.load", workflow: baseline.current ?? initial.workflow, isNew: !baseline.current, preferredAgent });
+          return;
+        }
+        if (data.type === "workflow.save") {
+          if (saving.current || data.workflow.id !== initial.workflow.id) return;
+          saving.current = true;
+          try {
+            baseline.current = await save({ workflow: data.workflow, previous: baseline.current });
+            frame.current?.postMessage({ type: "workflow.saved", ok: true });
+            void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+          } catch (failure) {
+            frame.current?.postMessage({ type: "workflow.saved", ok: false, error: errorText(failure) });
+          } finally {
+            saving.current = false;
+          }
+          return;
+        }
+        if (data.type === "history.list" || data.type === "history.log") {
+          const reply = data.type === "history.list" ? { type: "history.page", cursor: data.cursor }
+            : { type: "history.detail", runId: data.runId };
+          try {
+            if (!baseline.current) throw new Error("Save this workflow to view run history.");
+            const workflowId = baseline.current.id;
+            const result = data.type === "history.list" ? await listHistory({ workflowId, cursor: data.cursor })
+              : await readLog({ workflowId, agentId: data.agentId, runId: data.runId });
+            frame.current?.postMessage({ ...reply, result });
+          } catch (failure) {
+            frame.current?.postMessage({ ...reply, error: errorText(failure) });
+          }
+          return;
+        }
+        try {
+          if (data.type === "run.agents") {
+            const result = await client.agents.list({ filter: { workspaceId, statuses: ["idle", "running"] }, page: { limit: 100 } });
+            frame.current?.postMessage({ type: "run.agents", agents: result.entries.map(({ agent }) => ({
+              id: agent.id, label: agent.title || agent.id, running: agent.status === "running",
+            })) });
+            return;
+          }
+          if (data.type === "run.start") {
+            if (!baseline.current || data.options.workflowId !== baseline.current.id) throw new Error("Save this workflow before running it.");
+            frame.current?.postMessage({ type: "run.result", agentId: data.options.agentId, run: await run(data.options), action: true });
+            return;
+          }
+          const result = data.type === "run.get" ? await lookup({ agentId: data.agentId }) : await stop({ agentId: data.agentId, id: data.id });
+          frame.current?.postMessage({ type: "run.result", agentId: data.agentId, run: result, action: data.type === "run.stop" });
+        } catch (failure) {
+          frame.current?.postMessage({ type: "run.error", error: errorText(failure), action: data.type !== "run.get" });
+        }
+      }}
+    />
+  </View>;
+}
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : "Workflows could not complete this request.";
+}

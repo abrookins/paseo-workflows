@@ -1,0 +1,139 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+import { historyLogSchema, historyRunSchema, isRunning, storedRunSchema, type StoredRun } from "../shared/run.ts";
+import { workflowSchema, type Workflow } from "../shared/workflow.ts";
+
+const definitionsSchema = z.array(workflowSchema).max(100);
+
+export class Store {
+  private readonly directory: string;
+
+  constructor(directory: string) {
+    this.directory = directory;
+    mkdirSync(directory, { mode: 0o700, recursive: true });
+  }
+
+  definitions(seed: () => Workflow[]) {
+    const path = join(this.directory, "definitions.json");
+    const stored = read(path);
+    if (stored !== undefined) return definitionsSchema.parse(stored);
+    const first = definitionsSchema.parse(seed());
+    write(path, first);
+    return first;
+  }
+
+  saveDefinition(workflow: Workflow, previous: Workflow | null) {
+    const workflows = this.definitions(() => []);
+    const current = workflows.find(({ id }) => id === workflow.id) ?? null;
+    if (JSON.stringify(current) !== JSON.stringify(previous)) {
+      throw new Error("This workflow changed in another editor. Reopen it before saving.");
+    }
+    if (!workflow.title.trim()) throw new Error("Give the workflow a name.");
+    const next = current
+      ? workflows.map((entry) => entry.id === workflow.id ? workflow : entry)
+      : [...workflows, workflow];
+    write(join(this.directory, "definitions.json"), definitionsSchema.parse(next));
+    return workflow;
+  }
+
+  get(agentId: string) {
+    const stored = read(this.runPath(agentId));
+    return stored === undefined ? null : storedRunSchema.parse(stored);
+  }
+
+  put(run: StoredRun) {
+    write(this.runPath(run.agentId), run);
+  }
+
+  archive(run: StoredRun) {
+    write(this.archivePath(run.workflowId, run.id), describeLog(run));
+  }
+
+  history(workflowId: string, cursor?: string) {
+    const prefix = `history-${digest(workflowId)}-`;
+    const entries = new Map<string, ReturnType<typeof describeRun>>();
+    // ponytail: scan matching archives on demand. Add an index if a workflow accumulates many runs.
+    for (const file of readdirSync(this.directory)) {
+      const current = /^run-[a-f0-9]{64}\.json$/.test(file);
+      if (!current && !(file.startsWith(prefix) && file.endsWith(".json"))) continue;
+      const stored = read(join(this.directory, file));
+      const run = current ? describeRun(storedRunSchema.parse(stored)) : historyRunSchema.parse(stored);
+      if (run.workflowId === workflowId && (current || !entries.has(run.id))) entries.set(run.id, run);
+    }
+    const runs = [...entries.values()].sort((left, right) =>
+      (right.startedAt ?? right.updatedAt ?? "").localeCompare(left.startedAt ?? left.updatedAt ?? "")
+      || right.id.localeCompare(left.id));
+    const offset = cursor ? runs.findIndex(({ id }) => id === cursor) + 1 : 0;
+    const page = runs.slice(offset, offset + 25);
+    return { runs: page, nextCursor: runs.length > offset + page.length ? page.at(-1)!.id : null };
+  }
+
+  historyLog(workflowId: string, agentId: string, runId: string) {
+    const current = this.get(agentId);
+    const run = current?.id === runId ? describeLog(current) : historyLogSchema.optional().parse(read(this.archivePath(workflowId, runId)));
+    if (!run || run.id !== runId || run.workflowId !== workflowId || run.agentId !== agentId) return null;
+    return run;
+  }
+
+  restore() {
+    const recovered: StoredRun[] = [];
+    for (const file of readdirSync(this.directory)) {
+      if (!/^run-[a-f0-9]{64}\.json$/.test(file)) continue;
+      const stored = storedRunSchema.parse(read(join(this.directory, file)));
+      if (isRunning(stored.status)) {
+        // The daemon may have sent a prompt or accepted a turn while the plugin was offline.
+        stored.status = "paused";
+        stored.events.push({
+          id: randomUUID(), time: new Date().toISOString(), stepId: stored.stepId,
+          turnId: stored.turnId ?? undefined, messageId: stored.messageId ?? undefined,
+          text: "Interrupted by a plugin or daemon restart. Start a new run when ready.",
+        });
+        this.put(stored);
+        recovered.push(stored);
+      }
+    }
+    return recovered;
+  }
+
+  private runPath(agentId: string) {
+    return join(this.directory, `run-${digest(agentId)}.json`);
+  }
+
+  private archivePath(workflowId: string, runId: string) {
+    return join(this.directory, `history-${digest(workflowId)}-${digest(runId)}.json`);
+  }
+}
+
+function describeRun(run: StoredRun): z.output<typeof historyRunSchema> {
+  const first = run.events[0];
+  return {
+    id: run.id, workflowId: run.workflowId, agentId: run.agentId, agentTitle: run.agentTitle, status: run.status,
+    startedAt: first?.text === "Started workflow." ? first.time : null,
+    updatedAt: run.events.at(-1)?.time ?? null,
+  };
+}
+
+function describeLog(run: StoredRun) {
+  return { ...describeRun(run), events: run.events, steps: run.workflow.steps.map(({ id, title }) => ({ id, title })) };
+}
+
+function digest(id: string) {
+  return createHash("sha256").update(id).digest("hex");
+}
+
+function read(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new Error("Could not read stored workflow data.", { cause: error });
+  }
+}
+
+function write(path: string, value: unknown) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, JSON.stringify(value), { mode: 0o600, flush: true });
+  renameSync(temporary, path);
+}

@@ -1,0 +1,10 @@
+{
+  "id": "workflows",
+  "name": "Workflows",
+  "description": "Design judged workflows that continue Paseo agents across turns.",
+  "build": [["npm", "ci", "--include=dev", "--ignore-scripts"], ["npm", "run", "build"]],
+  "requirements": {
+    "paseo": ">=0.19.1",
+    "app": ">=0.20.2"
+  }
+}

@@ -1,0 +1,212 @@
+import { useCallback, useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import "@xyflow/react/dist/style.css";
+import "./style.css";
+import { createWorkflow, editableKinds, exampleWorkflow, removeStep, setRoute, stepTypes, workflowSchema, type Step, type Workflow } from "../shared/workflow";
+import { Graph } from "./graph";
+import { HistoryPanel } from "./history-panel";
+import { Inspector } from "./inspector";
+import { Preview } from "./preview";
+import { RunPanel } from "./run-panel";
+
+const embedded = window.parent !== window;
+const storageKey = "paseo-workflows-preview";
+
+function App() {
+  const [workflow, setWorkflow] = useState<Workflow>(() => loadStandalone()[0] ?? exampleWorkflow());
+  const [list, setList] = useState<Workflow[]>(loadStandalone);
+  const [selected, setSelected] = useState<string | null>("decision");
+  const [mode, setMode] = useState<"step" | "settings" | "preview" | "run" | "history" | "closed">("step");
+  const [save, setSave] = useState<"ready" | "dirty" | "saving" | "saved" | "error">("ready");
+  const [notice, setNotice] = useState("");
+  const [ready, setReady] = useState(!embedded);
+  const [savedDefinition, setSavedDefinition] = useState(!embedded);
+  const [preferredAgent, setPreferredAgent] = useState<string>();
+
+  useEffect(() => {
+    if (!embedded) return;
+    function receive(event: MessageEvent) {
+      if (event.source !== window.parent) return;
+      if (event.data?.type === "workflow.load") {
+        const parsed = workflowSchema.safeParse(event.data.workflow);
+        if (parsed.success) {
+          setWorkflow(parsed.data);
+          setSelected(parsed.data.steps.find(({ kind }) => kind === "decision")?.id ?? null);
+          if (event.data.isNew) setMode("settings");
+          if (typeof event.data.preferredAgent === "string") {
+            setPreferredAgent(event.data.preferredAgent);
+            setMode("run");
+          }
+          setSavedDefinition(!event.data.isNew);
+          setReady(true);
+        }
+      }
+      if (event.data?.type === "workflow.saved") {
+        setSave((state) => state === "saving" ? (event.data.ok ? "saved" : "error") : state);
+        if (event.data.ok) setSavedDefinition(true);
+        setNotice(event.data.ok ? "" : event.data.error || "Could not save this workflow.");
+      }
+    }
+    window.addEventListener("message", receive);
+    window.parent.postMessage({ type: "workflow.ready" }, "*");
+    return () => window.removeEventListener("message", receive);
+  }, []);
+
+  const change = useCallback((edit: (previous: Workflow) => Workflow) => {
+    setWorkflow(edit);
+    setSave("dirty");
+    setNotice("");
+  }, []);
+  const changeStep = useCallback((id: string, edit: (step: Step) => Step) =>
+    change((current) => ({ ...current, steps: current.steps.map((step) => step.id === id ? edit(step) : step) })), [change]);
+  const connect = useCallback((id: string, route: string, target: string | null) =>
+    changeStep(id, (step) => setRoute(step, route, target)), [changeStep]);
+  const select = useCallback((id: string | null) => {
+    setSelected(id);
+    if (id) setMode("step");
+  }, []);
+
+  function add(kind: typeof editableKinds[number], from?: { step: Step; route: string }) {
+    const id = newId();
+    const position = from ? { x: from.step.position.x + 255, y: from.step.position.y + 235 }
+      : { x: 245 + ((workflow.steps.length - 5) % 3) * 245, y: 260 + Math.floor((workflow.steps.length - 5) / 3) * 155 };
+    const step = stepTypes[kind].create({ id, title: stepTypes[kind].label, position });
+    if (workflow.steps.length + (step.kind === "decision" ? 2 : 1) > 100) {
+      setNotice("A workflow can contain up to 100 steps.");
+      return;
+    }
+    const added: Step[] = [step];
+    if (step.kind === "decision") {
+      const retry = stepTypes.retry.create({
+        id: newId(), title: "Retry", position: { x: position.x + 260, y: position.y + 130 },
+      });
+      const agent = from?.step.kind === "agent" ? from.step : workflow.steps.find(({ kind }) => kind === "agent");
+      added[0] = setRoute(step, "fail", retry.id);
+      added.push({ ...retry, next: agent?.id ?? null });
+    }
+    change((current) => ({
+      ...current,
+      steps: [...current.steps.map((candidate) => candidate.id === from?.step.id
+        ? setRoute(candidate, from.route, id) : candidate), ...added],
+    }));
+    select(id);
+  }
+
+  function saveWorkflow() {
+    const result = workflowSchema.safeParse(workflow);
+    if (!result.success || !workflow.title.trim()) {
+      setNotice("Give this workflow a name and check its connections.");
+      return;
+    }
+    if (embedded) {
+      setSave("saving");
+      window.parent.postMessage({ type: "workflow.save", workflow: result.data }, "*");
+      return;
+    }
+    const saved = upsert(loadStandalone(), result.data);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(saved));
+      setList(saved);
+      setSave("saved");
+    } catch {
+      setSave("error");
+      setNotice("The browser could not save this workflow.");
+    }
+  }
+
+  function openStandalone(id: string) {
+    if ((save === "dirty" || save === "error") && !window.confirm("Open another workflow and discard unsaved edits?")) return;
+    const next = id === "new" ? createWorkflow(newId(), "Untitled workflow") : list.find((entry) => entry.id === id);
+    if (!next) return;
+    setWorkflow(next);
+    setSelected("decision");
+    setMode(id === "new" ? "settings" : "step");
+    setSave(id === "new" ? "dirty" : "ready");
+    setNotice("");
+  }
+
+  return <main className="builder" aria-label="Workflow builder">
+    <header className="masthead">
+      <div className="heading">
+        <span className="brand" aria-hidden>⤨</span>
+        <div className="title-block"><span className="eyebrow">WORKFLOWS</span><h1>{workflow.title || "Untitled workflow"}</h1></div>
+        {save !== "ready" && <span className={`save-state ${save}`} role="status">{({
+          dirty: "Unsaved", saving: "Saving…", saved: "Saved", error: "Save failed",
+        })[save]}</span>}
+      </div>
+      <div className="header-actions">
+        {!embedded && <select aria-label="Open workflow" value={workflow.id} onChange={(e) => openStandalone(e.target.value)}>
+          {!list.some(({ id }) => id === workflow.id) && <option value={workflow.id}>{workflow.title}</option>}
+          {list.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
+          <option value="new">+ New workflow</option>
+        </select>}
+        <button className="button" type="button" disabled={!ready}
+          onClick={() => setMode(mode === "preview" ? "step" : "preview")}><span aria-hidden>▷</span> Preview</button>
+        <button className="button accent" type="button" disabled={!ready || save === "saving"} onClick={saveWorkflow}>Save workflow</button>
+        {embedded && <button className="button" type="button" disabled={!ready}
+          onClick={() => setMode(mode === "run" ? "step" : "run")}>Run</button>}
+        {embedded && <button className="button" type="button" disabled={!ready || !savedDefinition}
+          aria-pressed={mode === "history"} onClick={() => setMode(mode === "history" ? "step" : "history")}>History</button>}
+      </div>
+    </header>
+    {mode === "history" ? <HistoryPanel /> : <div className="workbench">
+      <section className="canvas" aria-label="Workflow graph">
+        <div className="graph-tools">
+          <div className="tools-buttons">
+            <details className="add-menu">
+              <summary className="button"><span aria-hidden>+</span> Add step</summary>
+              <div className="menu-items">{editableKinds.map((kind) => <button key={kind} type="button" onClick={(e) => {
+                e.currentTarget.closest("details")?.removeAttribute("open");
+                add(kind);
+              }}><span className={`step-icon ${kind}`} aria-hidden>{stepTypes[kind].symbol}</span>{stepTypes[kind].label}</button>)}</div>
+            </details>
+            <button className="button" type="button" onClick={() => setMode(mode === "settings" ? "closed" : "settings")}>Workflow settings</button>
+          </div>
+        </div>
+        {ready && <Graph key={workflow.id} workflow={workflow} selected={mode === "step" ? selected : null}
+          select={select} edit={change} connect={connect} />}
+        {!ready && <div className="loading" role="status">Loading workflow…</div>}
+        <footer className="canvas-status">{workflow.steps.length} steps <span /> Default: {workflow.defaultRetries} retries</footer>
+      </section>
+      {mode !== "closed" && ready && <aside className="inspector" aria-label={mode === "preview" ? "Preview run" : mode === "run" ? "Run workflow" : "Step inspector"}>
+        {mode === "preview"
+          ? <Preview workflow={workflow} close={() => setMode("step")} />
+          : mode === "run" ? <RunPanel workflow={workflow}
+            saved={savedDefinition && (save === "ready" || save === "saved")} preferredAgent={preferredAgent} close={() => setMode("step")} />
+          : <Inspector workflow={workflow} step={mode === "step" ? workflow.steps.find(({ id }) => id === selected) : undefined}
+            update={(step) => changeStep(step.id, () => step)}
+            connect={connect}
+            add={add} newId={newId} remove={(id) => { change((current) => removeStep(current, id)); setSelected(null); setMode("settings"); }}
+            defaults={(count) => change((current) => ({ ...current, defaultRetries: count }))}
+            rename={(title) => change((current) => ({ ...current, title }))}
+            close={() => setMode("closed")} />}
+      </aside>}
+    </div>}
+    {notice && <div className="toast" role="alert">{notice}<button className="icon-button" aria-label="Dismiss message" onClick={() => setNotice("")}>×</button></div>}
+  </main>;
+}
+
+function loadStandalone(): Workflow[] {
+  if (!embedded) {
+    try {
+      const data: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "null");
+      if (Array.isArray(data)) return data.map((item) => workflowSchema.parse(item));
+    } catch {
+      return [exampleWorkflow()];
+    }
+  }
+  return [exampleWorkflow()];
+}
+
+function upsert(workflows: Workflow[], next: Workflow) {
+  return workflows.some(({ id }) => id === next.id)
+    ? workflows.map((entry) => entry.id === next.id ? next : entry)
+    : [...workflows, next];
+}
+
+function newId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  return `step-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+createRoot(document.getElementById("root")!).render(<App />);

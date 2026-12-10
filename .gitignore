@@ -1,0 +1,16 @@
+node_modules/
+client/editor.generated.ts
+preview/
+.ai/
+.paseo/
+.env*
+*.env
+.npmrc
+*.key
+*.pem
+*.p12
+*.pfx
+definitions.json
+run-*.json
+history-*.json
+.DS_Store

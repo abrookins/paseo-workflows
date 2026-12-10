@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { exampleWorkflow } from "../shared/workflow.ts";
+import { runOptionsSchema } from "../shared/run.ts";
+import { evidence } from "../server/evidence.ts";
+import { Runner } from "../server/runner.ts";
+import { Store } from "../server/store.ts";
+import { openai, verifyOpenAIFile } from "../server/openai.ts";
+
+const agentId = "sandbox-agent";
+
+function fixture(t, overrides = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "workflows-runner-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = new Store(directory);
+  const workflow = exampleWorkflow();
+  const messages = [];
+  let latest = null;
+  let active = null;
+  const agent = {
+    async snapshot() { return { turnId: active, blocked: false, title: "Test session" }; },
+    async latestTurn() { return latest; },
+    async send(text, id) { messages.push({ text, id }); },
+  };
+  const judge = {
+    async decide(_step, input) { return { outcomeId: input.includes("MEASURED_RESULT") ? "pass" : "fail" }; },
+    async corrections() { return "Run the experiment and report the result."; },
+    ...overrides,
+  };
+  const runner = new Runner(store, judge);
+  t.after(() => runner.close());
+  function record(id, text, message = messages.at(-1)) {
+    active = null;
+    latest = { id, items: [
+      { type: "user_message", text: message?.text ?? "Report evidence from the experiment.", clientMessageId: message?.id },
+      { type: "assistant_message", text },
+    ] };
+    return latest;
+  }
+  return {
+    directory, store, workflow, judge, agent, runner, messages, record,
+    activate(turnId) { active = turnId; },
+    start(extra = {}) {
+      return runner.start(workflow, runOptionsSchema.parse({ workflowId: workflow.id, agentId, ...extra }), agent);
+    },
+    async complete(id, text) {
+      record(id, text);
+      await runner.turnEnded(agentId, id, "completed", agent);
+      return runner.get(agentId);
+    },
+  };
+}
+
+test("judges a completed turn, retries with corrections, and stops on Pass", async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.start()).status, "waiting");
+  assert.equal(f.messages.length, 1);
+  assert.equal((await f.complete("t1", "I will run it later.")).status, "waiting");
+  assert.equal(f.messages[1].text, "Run the experiment and report the result.");
+  const result = await f.complete("t2", "MEASURED_RESULT: 12 of 12.");
+  assert.equal(result.status, "completed");
+  assert.deepEqual(result.retries, { retry: 1 });
+  assert.match(result.events.map(({ text }) => text).join("\n"), /Fail[\s\S]+Retry 1 of 3[\s\S]+Pass/);
+  assert.equal(f.messages.length, 2);
+});
+
+test("keeps the step and turn log after another run in the same session", async (t) => {
+  const f = fixture(t);
+  const first = await f.start();
+  await f.complete("t1", "Plan only.");
+  await f.complete("t2", "MEASURED_RESULT");
+  const decision = f.workflow.steps.find(({ id }) => id === "decision");
+  const originalTitle = decision.title;
+  decision.title = "Renamed decision";
+  const second = await f.start({ stepId: "end" });
+  const restored = new Store(f.directory);
+  assert.deepEqual(restored.history(f.workflow.id).runs.map(({ id }) => id).sort(), [first.id, second.id].sort());
+  assert.equal(restored.history("other-workflow").runs.length, 0);
+  assert.equal(restored.historyLog("other-workflow", agentId, first.id), null);
+  const log = restored.historyLog(f.workflow.id, agentId, first.id);
+  assert.equal(log.agentTitle, "Test session");
+  assert.equal(log.status, "completed");
+  assert.equal(log.steps.find(({ id }) => id === "decision").title, originalTitle);
+  assert.deepEqual(log.events.filter(({ outcome }) => outcome).map((event) =>
+    [event.stepId, event.turnId, event.outcome.id, event.nextStepId]), [
+    ["decision", "t1", "fail", "retry"], ["decision", "t2", "pass", "end"],
+  ]);
+  assert.equal(log.events.find(({ text, turnId }) => text === "Agent turn completed." && turnId === "t1").messageId,
+    f.messages[0].id);
+  assert(log.events.some(({ stepId, nextStepId }) => stepId === "retry" && nextStepId === "agent"));
+  assert(log.events.every(({ id }) => id));
+  assert.equal(new Set(log.events.map(({ id }) => id)).size, log.events.length);
+});
+
+test("observes the already-running turn or the next turn without sending input", async (t) => {
+  const f = fixture(t);
+  f.activate("t1");
+  assert.equal((await f.start({ silent: true, stepId: "decision" })).turnId, "t1");
+  await f.runner.turnEnded(agentId, "old", "completed", f.agent);
+  assert.equal(f.messages.length, 0);
+  assert.equal((await f.complete("t1", "MEASURED_RESULT")).status, "completed");
+  assert.equal((await f.start({ silent: true })).turnId, null);
+  f.runner.turnStarted(agentId, "t2");
+  assert.equal(f.runner.get(agentId).turnId, "t2");
+  assert.equal((await f.complete("t2", "MEASURED_RESULT")).status, "completed");
+  assert.equal(f.messages.length, 0);
+});
+
+test("enforces inherited and explicit retry limits including zero", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  for (const turn of ["first", "second", "third"]) assert.equal((await f.complete(turn, "Plan only")).status, "waiting");
+  assert.equal((await f.complete("fourth", "Plan only")).status, "exhausted");
+  assert.equal(f.messages.length, 4);
+  f.workflow.steps.find(({ kind }) => kind === "retry").maxRetries = 0;
+  await f.start();
+  assert.equal((await f.complete("fifth", "Plan only")).status, "exhausted");
+  assert.equal(f.messages.length, 5);
+});
+
+test("uses configured text when corrections are off or fail", async (t) => {
+  let calls = 0;
+  const f = fixture(t, { async corrections() { calls++; throw new Error("Network"); } });
+  const retry = f.workflow.steps.find(({ kind }) => kind === "retry");
+  retry.corrections = false;
+  retry.message = "My exact instructions.";
+  const first = await f.start();
+  await f.complete("t1", "Plan only");
+  assert.equal(f.messages.at(-1).text, retry.message);
+  assert.equal(calls, 0);
+  f.runner.stop(agentId, first.id);
+  retry.corrections = true;
+  await f.start();
+  await f.complete("t2", "Plan only");
+  assert.equal(calls, 1);
+  assert.equal(f.messages.at(-1).text, retry.message);
+});
+
+test("drops duplicate events and pauses if a newer turn starts during judging", async (t) => {
+  let calls = 0;
+  const entered = Promise.withResolvers();
+  const model = Promise.withResolvers();
+  const f = fixture(t, {
+    async decide() { calls++; entered.resolve(); return model.promise; },
+  });
+  await f.start();
+  f.record("t1", "Plan only");
+  const judgment = f.runner.turnEnded(agentId, "t1", "completed", f.agent);
+  await entered.promise;
+  await f.runner.turnEnded(agentId, "t1", "completed", f.agent);
+  f.activate("t2");
+  f.runner.turnStarted(agentId, "t2");
+  model.resolve({ outcomeId: "fail" });
+  await judgment;
+  assert.equal(calls, 1);
+  assert.equal(f.messages.length, 1);
+  assert.equal(f.runner.get(agentId).status, "paused");
+});
+
+test("ignores an unrelated message and pauses on cancellation", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.record("t1", "Plan only", { text: "A different message.", id: "other-id" });
+  await f.runner.turnEnded(agentId, "t1", "completed", f.agent);
+  assert.equal(f.runner.get(agentId).status, "paused");
+  await f.start();
+  await f.runner.turnEnded(agentId, "t2", "canceled", f.agent);
+  assert.equal(f.runner.get(agentId).status, "paused");
+  assert.equal(f.messages.length, 2);
+});
+
+test("restores interrupted runs without resending and rejects stale saves", async (t) => {
+  const f = fixture(t);
+  const first = await f.start();
+  f.store.put({ ...first, events: first.events.map(({ time, text }) => ({ time, text })) });
+  f.runner.close();
+  const restored = new Store(f.directory);
+  assert.equal(restored.restore().length, 1);
+  const restarted = new Runner(restored, f.judge);
+  t.after(() => restarted.close());
+  f.record("t1", "Plan only");
+  await restarted.turnEnded(agentId, "t1", "completed", f.agent);
+  assert.equal(restarted.get(agentId).status, "paused");
+  assert.equal(restarted.get(agentId).id, first.id);
+  assert.equal(restored.historyLog(f.workflow.id, agentId, first.id).events[0].text, "Started workflow.");
+  assert.equal(f.messages.length, 1);
+  const [base] = restored.definitions(() => [f.workflow]);
+  restored.saveDefinition({ ...base, title: "Renamed" }, base);
+  assert.throws(() => restored.saveDefinition({ ...base, title: "Stale" }, base), /changed in another editor/);
+  assert.equal(restored.definitions(() => [])[0].title, "Renamed");
+});
+
+test("checks the key from the chosen env file and distinguishes file and authentication errors", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "workflows-credentials-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "test.env");
+  await assert.rejects(verifyOpenAIFile(file, assert.fail), /could not read/);
+  writeFileSync(file, "OTHER_TOKEN=fixture-value\n");
+  await assert.rejects(verifyOpenAIFile(file, assert.fail), /needs a value for OPENAI_API_KEY/);
+  writeFileSync(file, "OTHER_TOKEN=fixture-value\nOPENAI_API_KEY='fixture-key'\n");
+  await assert.rejects(verifyOpenAIFile(file, async () => new Response("fixture-key", { status: 401 })),
+    /OpenAI rejected the API key \(HTTP 401\)/);
+  await verifyOpenAIFile(file, async (url, options) => {
+    assert.equal(url, "https://api.openai.com/v1/decisions");
+    assert.equal(options.headers.Authorization, "Bearer fixture-key");
+    assert.equal(options.redirect, "error");
+    assert.equal(JSON.parse(options.body).input, "Connection test");
+    assert.doesNotMatch(options.body, /fixture-value|fixture-key/);
+    return Response.json({ answers: [{ name: "workflow_outcome", type: "choice", choice: "Pass" }] });
+  });
+});
+
+test("routes a custom outcome to another step and rejects disconnected reachable routes", async (t) => {
+  const f = fixture(t, { async decide() { return { outcomeId: "review" }; } });
+  const node = f.workflow.steps.find(({ kind }) => kind === "decision");
+  node.outcomes.push({ id: "review", label: "Review", target: null });
+  await assert.rejects(f.start(), /Connect "Review"/);
+  node.outcomes.at(-1).target = "end";
+  await f.start();
+  const result = await f.complete("t1", "Reviewed.");
+  assert.equal(result.status, "completed");
+  assert.match(result.events.map(({ text }) => text).join("\n"), /→ Review/);
+});
+
+test("limits the evidence sent to the judge and scrubs common credential formats", () => {
+  const turn = { id: "t1", items: [
+    { type: "assistant_message", text: "Authorization: Bearer secret-value" },
+    { type: "tool_call", name: "shell", status: "completed", detail: { type: "shell", command: "hidden command", output: "check passed" } },
+    { type: "tool_call", name: "read", status: "completed", detail: { type: "read", content: "hidden file" } },
+    { type: "reasoning", text: "hidden reasoning" },
+  ] };
+  const brief = evidence("test objective", turn, false);
+  const extended = evidence("test objective", turn, true);
+  assert.doesNotMatch(brief, /check passed/);
+  assert.match(extended, /check passed/);
+  assert.doesNotMatch(extended, /hidden|secret-value/);
+});
+
+test("sends a choice request to Decisions and validates the returned value", async () => {
+  let choice = "Fail";
+  const judge = openai(() => "test-key", async (url, options) => {
+    assert.equal(url, "https://api.openai.com/v1/decisions");
+    const body = JSON.parse(options.body);
+    assert.equal(body.model, "gpt-6-luna");
+    assert.deepEqual(body.questions[0].choices.map(({ value }) => value), ["Pass", "Fail"]);
+    return Response.json({ answers: [{ type: "choice", name: "workflow_outcome", choice, confidence: 0.9 }] });
+  });
+  const step = exampleWorkflow().steps.find(({ kind }) => kind === "decision");
+  const { signal } = new AbortController();
+  assert.deepEqual(await judge.decide(step, "A plan.", signal), { outcomeId: "fail", confidence: 0.9 });
+  choice = "Unexpected";
+  await assert.rejects(judge.decide(step, "A plan.", signal), /did not return a configured workflow outcome/);
+});

@@ -1,0 +1,40 @@
+import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+import { historyLogSchema, historyPageSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
+import { workflowSchema } from "./workflow.ts";
+
+const agentInput = z.object({ agentId: z.string().min(1).max(128) });
+export const verifyCredentials = defineRpc({
+  name: "credentials.verify",
+  input: z.object({ envFile: z.string().trim().min(1).max(4096) }),
+  output: z.object({ daemonOverride: z.boolean() }),
+});
+export const listWorkflows = defineRpc({
+  name: "workflows.list", input: z.object({}), output: z.array(workflowSchema),
+});
+export const saveWorkflow = defineRpc({
+  name: "workflows.save",
+  input: z.object({ workflow: workflowSchema, previous: workflowSchema.nullable() }),
+  output: workflowSchema,
+});
+export const startWorkflow = defineRpc({
+  name: "runs.start", input: runOptionsSchema, output: runSummarySchema,
+});
+export const getRun = defineRpc({
+  name: "runs.get", input: agentInput, output: runSummarySchema.nullable(),
+});
+export const stopRun = defineRpc({
+  name: "runs.stop",
+  input: agentInput.extend({ id: z.string().min(1).max(128) }),
+  output: runSummarySchema,
+});
+export const listRunHistory = defineRpc({
+  name: "history.list",
+  input: z.object({ workflowId: z.string().min(1).max(100), cursor: z.string().min(1).max(128).optional() }),
+  output: historyPageSchema,
+});
+export const getRunLog = defineRpc({
+  name: "history.log",
+  input: agentInput.extend({ workflowId: z.string().min(1).max(100), runId: z.string().min(1).max(128) }),
+  output: historyLogSchema.nullable(),
+});

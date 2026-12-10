@@ -1,0 +1,156 @@
+import { z } from "zod";
+
+const node = z.object({
+  id: z.string().uuid().or(z.string().regex(/^[a-z][a-z0-9-]{0,63}$/)),
+  title: z.string().max(100),
+  position: z.object({ x: z.number(), y: z.number() }),
+});
+const next = z.string().nullable();
+const retries = z.number().int().min(0).max(100);
+export const stepSchema = z.discriminatedUnion("kind", [
+  node.extend({ kind: z.literal("start"), next }),
+  node.extend({ kind: z.literal("agent"), next, mode: z.enum(["send", "observe"]), input: z.string().max(20000) }),
+  node.extend({
+    kind: z.literal("decision"),
+    prompt: z.string().max(20000),
+    outcomes: z.array(z.object({
+      id: z.string(), label: z.string().max(60), description: z.string().max(500).optional(), target: next,
+    })).min(1).max(20),
+  }),
+  node.extend({
+    kind: z.literal("retry"), next, maxRetries: retries.nullable(),
+    corrections: z.boolean(), message: z.string().max(20000),
+  }),
+  node.extend({ kind: z.literal("end") }),
+]);
+export const workflowSchema = z.object({
+  id: z.string().max(100),
+  title: z.string().max(100),
+  defaultRetries: retries,
+  steps: z.array(stepSchema).min(2).max(100),
+}).refine(({ steps }) => {
+  const ids = new Set(steps.map(({ id }) => id));
+  return ids.size === steps.length
+    && steps.filter(({ kind }) => kind === "start").length === 1
+    && steps.filter(({ kind }) => kind === "end").length === 1
+    && steps.every((step) => {
+      const links = routes(step);
+      return new Set(links.map(({ id }) => id)).size === links.length
+        && links.every(({ target }) => target === null || ids.has(target));
+    });
+}, "Workflow contains duplicate steps or invalid routes.");
+
+export type Workflow = z.infer<typeof workflowSchema>;
+export type Step = z.infer<typeof stepSchema>;
+export type StepKind = Step["kind"];
+export type StepPosition = Step["position"];
+
+interface StepType<K extends StepKind> {
+  label: string;
+  symbol: string;
+  create: (base: z.infer<typeof node>) => Extract<Step, { kind: K }>;
+}
+
+export const stepTypes: { [K in StepKind]: StepType<K> } = {
+  start: { label: "Start", symbol: "▶", create: (base) => ({ ...base, kind: "start", next: null }) },
+  agent: { label: "Agent", symbol: "✦", create: (base) => ({ ...base, kind: "agent", next: null, mode: "send", input: "" }) },
+  decision: {
+    label: "Decision", symbol: "◇",
+    create: (base) => ({
+      ...base, kind: "decision", prompt: "",
+      outcomes: [{ id: "pass", label: "Pass", target: "end" }, { id: "fail", label: "Fail", target: null }],
+    }),
+  },
+  retry: {
+    label: "Retry", symbol: "↻",
+    create: (base) => ({ ...base, kind: "retry", next: null, maxRetries: null, corrections: false, message: "" }),
+  },
+  end: { label: "End", symbol: "■", create: (base) => ({ ...base, kind: "end" }) },
+};
+
+export const defaultRetryMessage = "Continue from your last turn. Address the remaining work and show the evidence before stopping.";
+export const editableKinds = ["agent", "decision", "retry"] as const;
+
+export function createWorkflow(id: string, title: string): Workflow {
+  return {
+    id, title, defaultRetries: 3,
+    steps: [
+      { ...stepTypes.start.create({ id: "start", title: "Start", position: { x: 0, y: 0 } }), next: "agent" },
+      { ...stepTypes.agent.create({ id: "agent", title: "Work the task", position: { x: 245, y: 0 } }), next: "decision" },
+      {
+        ...stepTypes.decision.create({ id: "decision", title: "Check progress", position: { x: 490, y: 0 } }),
+        outcomes: [{ id: "pass", label: "Pass", target: "end" }, { id: "fail", label: "Fail", target: "retry" }],
+      },
+      { ...stepTypes.end.create({ id: "end", title: "End", position: { x: 770, y: -96 } }) },
+      { ...stepTypes.retry.create({ id: "retry", title: "Continue the task", position: { x: 770, y: 132 } }), next: "agent" },
+    ],
+  };
+}
+
+export function exampleWorkflow(): Workflow {
+  const workflow = createWorkflow("evidence-loop", "Continue the experiment");
+  return {
+    ...workflow,
+    steps: workflow.steps.map((step) => {
+      if (step.kind === "agent") return {
+        ...step,
+        input: "Run the next experiment. Keep the comparison inputs fixed, inspect the results, and use the todo list to record the next decision after you see the evidence.",
+      };
+      if (step.kind === "decision") return {
+        ...step,
+        prompt: "Pass when the agent has made meaningful progress and shown evidence. Look for a completed experiment, measured results, and a decision that follows from those results.\n\nFail when the agent stops with a proposed experiment or unverified results while in-scope work can continue.",
+      };
+      if (step.kind === "retry") return { ...step, corrections: true };
+      return step;
+    }),
+  };
+}
+
+export function routes(step: Step) {
+  if (step.kind === "decision") return step.outcomes;
+  return "next" in step ? [{ id: "next", label: step.kind === "retry" ? "Retry" : "", target: step.next }] : [];
+}
+
+export function setRoute(step: Step, route: string, target: string | null): Step {
+  if (step.kind === "decision") {
+    return { ...step, outcomes: step.outcomes.map((outcome) => outcome.id === route ? { ...outcome, target } : outcome) };
+  }
+  return "next" in step && route === "next" ? { ...step, next: target } : step;
+}
+
+export function loopRoutes(workflow: Workflow) {
+  const steps = new Map(workflow.steps.map((step) => [step.id, step]));
+  const visited = new Set<string>();
+  const active = new Set<string>();
+  const loops = new Set<string>();
+  function visit(step: Step) {
+    if (visited.has(step.id)) return;
+    visited.add(step.id);
+    active.add(step.id);
+    for (const route of routes(step)) {
+      const target = route.target && steps.get(route.target);
+      if (!target) continue;
+      if (active.has(target.id)) loops.add(`${step.id}/${route.id}`);
+      else visit(target);
+    }
+    active.delete(step.id);
+  }
+  const start = workflow.steps.find(({ kind }) => kind === "start");
+  if (start) visit(start);
+  workflow.steps.forEach(visit);
+  return loops;
+}
+
+export function removeStep(workflow: Workflow, id: string): Workflow {
+  const step = workflow.steps.find((candidate) => candidate.id === id);
+  if (!step || step.kind === "start" || step.kind === "end") return workflow;
+  return {
+    ...workflow,
+    steps: workflow.steps.filter((candidate) => candidate.id !== id).map((candidate) =>
+      routes(candidate).reduce((current, route) => route.target === id ? setRoute(current, route.id, null) : current, candidate)),
+  };
+}
+
+export function retryLimit(workflow: Workflow, step: Extract<Step, { kind: "retry" }>) {
+  return step.maxRetries ?? workflow.defaultRetries;
+}
