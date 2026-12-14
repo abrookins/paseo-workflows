@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@xyflow/react/dist/style.css";
 import "./style.css";
-import { createWorkflow, editableKinds, exampleWorkflow, removeStep, setRoute, stepTypes, workflowSchema, type Step, type Workflow } from "../shared/workflow";
+import { createWorkflow, editableKinds, exampleWorkflow, inputSchema, removeStep, setRoute, stepTypes, workflowSchema, type Step, type Workflow } from "../shared/workflow";
 import { Graph } from "./graph";
 import { arrangeWorkflow } from "../shared/authoring";
 import { HistoryPanel } from "./history-panel";
@@ -24,6 +24,7 @@ function App() {
   const [savedDefinition, setSavedDefinition] = useState(!embedded);
   const [preferredAgent, setPreferredAgent] = useState<string>();
   const [arrangement, setArrangement] = useState(0);
+  const [schemaDraft, setSchemaDraft] = useState<{ text: string; error?: string }>();
 
   useEffect(() => {
     if (!embedded) return;
@@ -33,6 +34,7 @@ function App() {
         const parsed = workflowSchema.safeParse(event.data.workflow);
         if (parsed.success) {
           setWorkflow(parsed.data);
+          setSchemaDraft(undefined);
           setSelected(parsed.data.steps.find(({ kind }) => kind === "decision")?.id ?? null);
           if (event.data.isNew) setMode("settings");
           if (typeof event.data.preferredAgent === "string") {
@@ -95,6 +97,10 @@ function App() {
   }
 
   function saveWorkflow() {
+    if (schemaDraft?.error) {
+      setNotice(schemaDraft.error);
+      return;
+    }
     const result = workflowSchema.safeParse(workflow);
     if (!result.success || !workflow.title.trim()) {
       setNotice("Give this workflow a name and check its connections.");
@@ -116,11 +122,27 @@ function App() {
     }
   }
 
+  function editInputSchema(text: string) {
+    try {
+      const parsed = text.trim() ? inputSchema.safeParse(JSON.parse(text)) : undefined;
+      if (parsed && !parsed.success) {
+        throw new Error("Use an OpenAPI object schema with type set to \"object\" and named properties.");
+      }
+      setSchemaDraft({ text });
+      change((current) => ({ ...current, inputSchema: parsed?.data }));
+    } catch (error) {
+      setSchemaDraft({ text, error: error instanceof SyntaxError ? "Enter a valid JSON schema." : (error as Error).message });
+      setSave("dirty");
+      setNotice("");
+    }
+  }
+
   function openStandalone(id: string) {
     if ((save === "dirty" || save === "error") && !window.confirm("Open another workflow and discard unsaved edits?")) return;
     const next = id === "new" ? createWorkflow(newId(), "Untitled workflow") : list.find((entry) => entry.id === id);
     if (!next) return;
     setWorkflow(next);
+    setSchemaDraft(undefined);
     setSelected("decision");
     setMode(id === "new" ? "settings" : "step");
     setSave(id === "new" ? "dirty" : "ready");
@@ -188,6 +210,8 @@ function App() {
             defaults={(count) => change((current) => ({ ...current, defaultRetries: count }))}
             rename={(title) => change((current) => ({ ...current, title }))}
             setInputs={(inputs) => change((current) => ({ ...current, inputs }))}
+            schemaText={schemaDraft?.text ?? (workflow.inputSchema ? JSON.stringify(workflow.inputSchema, null, 2) : "")}
+            schemaError={schemaDraft?.error} editInputSchema={editInputSchema}
             close={() => setMode("closed")} />}
       </aside>}
     </div>}

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { decisionFields, fieldValues, workflowSchema } from "./workflow.ts";
+import { decisionFields, fieldValues, inputValues, workflowSchema } from "./workflow.ts";
 
 export const runOptionsSchema = z.object({
   workflowId: z.string().min(1).max(100),
@@ -8,7 +8,7 @@ export const runOptionsSchema = z.object({
   silent: z.boolean().default(false),
   objective: z.string().trim().max(12000).default(""),
   includeToolOutput: z.boolean().default(false),
-  inputs: fieldValues.default({}),
+  inputs: inputValues.default({}),
 });
 
 export const runStatusSchema = z.enum(["waiting", "judging", "awaiting-input", "completed", "exhausted", "paused", "stopped", "error"]);
@@ -59,7 +59,7 @@ export const storedRunSchema = runSummarySchema.extend({
   nextStep: z.string().nullable(),
   transitions: z.number().int().nonnegative(),
   lastJudgedTurn: z.string().nullable(),
-  inputs: fieldValues.default({}),
+  inputs: inputValues.default({}),
   results: z.record(z.string(), fieldValues).default({}),
 });
 
@@ -73,7 +73,7 @@ export const historyLogSchema = historyRunSchema.extend({
   steps: z.array(z.object({ id: z.string(), title: z.string() })),
   events: z.array(runEventSchema),
   workflow: workflowSchema.optional(),
-  inputs: fieldValues.optional(),
+  inputs: inputValues.optional(),
   results: z.record(z.string(), fieldValues).optional(),
   objective: z.string().optional(),
 });

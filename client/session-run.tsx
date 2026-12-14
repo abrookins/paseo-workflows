@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import { answerCheckpoint, getRun, startWorkflow, stopRun } from "../shared/contracts";
 import { isRunning, type RunOptions } from "../shared/run";
+import { inputFields, readInputFields } from "../shared/inputs";
 import { stepTypes, waitsForTurnOnEntry } from "../shared/workflow";
 import { useWorkflows } from "./builder";
 
@@ -18,7 +19,7 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const available = running || status === "idle";
   const workflows = useWorkflows(host.id);
   const [workflowId, setWorkflowId] = useState<string>();
-  const [inputs, setInputs] = useState<RunOptions["inputs"]>({});
+  const [inputDraft, setInputDraft] = useState<Record<string, string>>({});
   const [response, setResponse] = useState("");
   const workflow = workflows.data?.find(({ id }) => id === workflowId);
   const lookup = useRpc(getRun);
@@ -48,7 +49,8 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const current = run.data;
   const active = current && isRunning(current.status);
   const disabled = !available || !run.isSuccess || action.isPending;
-  const missingInput = workflow?.inputs?.some(({ name, required }) => required && !(inputs[name] ?? "").trim());
+  const fields = workflow ? inputFields(workflow) : [];
+  const { inputs, missing, error: inputError } = readInputFields(fields, inputDraft, Boolean(workflow?.inputSchema));
   const inputStyle = { color: colors.foreground, backgroundColor: colors.surface2, padding: 8, borderRadius: 6, minHeight: 44 };
   const hint = status === null ? "Loading session…" : "This session isn’t ready to run a workflow.";
 
@@ -92,22 +94,28 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
         <Pressable accessibilityRole="button" disabled={action.isPending} onPress={() => {
           action.reset();
           setWorkflowId(undefined);
-          setInputs({});
+          setInputDraft({});
         }} style={{ minHeight: 44, justifyContent: "center" }}>
           <Text style={{ color: colors.accent }}>Change workflow</Text>
         </Pressable>
       </View>}
-      {workflow?.inputs?.map(({ name, label }) => <View key={name} style={{ gap: 4 }}>
-        <Text style={{ color: colors.foreground }}>{label}</Text>
-        <TextInput accessibilityLabel={label} value={inputs[name] ?? ""} maxLength={4000} multiline style={inputStyle}
-          onChangeText={(value) => setInputs((previous) => ({ ...previous, [name]: value }))} />
+      {fields.map(({ name, label, kind, required, description }) => <View key={name} style={{ gap: 4 }}>
+        <Text style={{ color: colors.foreground }}>{label}{required ? " (required)" : ""}</Text>
+        <TextInput accessibilityLabel={label} value={Object.hasOwn(inputDraft, name) ? inputDraft[name] : ""} style={inputStyle}
+          maxLength={workflow?.inputSchema ? 48000 : 4000} multiline={kind === "text" || kind === "json"}
+          inputMode={kind === "number" ? "decimal" : undefined}
+          placeholder={kind === "boolean" ? "true or false" : kind === "json" ? "JSON value" : undefined}
+          autoCapitalize={kind === "text" ? "sentences" : "none"}
+          onChangeText={(value) => setInputDraft((previous) => ({ ...previous, [name]: value }))} />
+        {description && <Text style={{ color: colors.foregroundMuted }}>{description}</Text>}
       </View>)}
+      {inputError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{inputError}</Text>}
       {(workflow?.steps ?? workflows.data)?.map((entry) => {
         const step = "kind" in entry ? entry : undefined;
         const title = entry.title || (step ? stepTypes[step.kind].label : entry.id);
         const waitsForTurn = workflow && waitsForTurnOnEntry(workflow, step);
         const label = step ? waitsForTurn ? "Wait for turn" : running ? "Observe turn" : "Run now" : "Choose step";
-        const blocked = disabled || Boolean(step && missingInput);
+        const blocked = disabled || Boolean(step && (missing || inputError));
         return <Pressable key={entry.id} accessibilityRole="button"
           accessibilityLabel={step ? `Start at ${title} · ${label}` : `Choose ${title}`}
           accessibilityState={{ disabled: blocked }} disabled={blocked} onPress={() => {

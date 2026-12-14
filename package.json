@@ -37,5 +37,9 @@
     "typescript": "^5.9.3",
     "zod": "4.4.3"
   },
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1"
+  }
 }

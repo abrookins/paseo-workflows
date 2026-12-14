@@ -20,7 +20,7 @@ test("scrubs the recorded graph and inspects matching turn inputs and outputs", 
     { time, stepId: "end", text: "Workflow complete." },
   ];
   const steps = workflow.steps.map(({ id, title }) => ({ id, title }));
-  const log = { ...run, workflow, inputs: { pr: "#2923" }, events, steps, results: { agent: { head: "abc123" } } };
+  const log = { ...run, workflow, inputs: { pr: "#2923", publish: false }, events, steps, results: { agent: { head: "abc123" } } };
   const oldLog = { ...legacy, events: [events[0]], steps };
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());
@@ -46,6 +46,7 @@ test("scrubs the recorded graph and inspects matching turn inputs and outputs", 
   const slider = frame.getByRole("slider", { name: "Timeline position" });
   const inspect = frame.getByRole("region", { name: "Selected event" });
   await frame.getByRole("region", { name: "Workflow inputs" }).getByText("#2923", { exact: true }).waitFor();
+  await frame.getByRole("region", { name: "Workflow inputs" }).getByText("false", { exact: true }).waitFor();
   await slider.press("Home");
   await inspect.getByRole("heading", { name: "Started workflow." }).waitFor();
   await frame.getByRole("button", { name: "Next event" }).click();
@@ -70,6 +71,59 @@ test("scrubs the recorded graph and inspects matching turn inputs and outputs", 
   await frame.getByRole("button", { name: /Older run/ }).click();
   await frame.getByText("This run has no saved input values.", { exact: true }).waitFor();
   assert.equal(await frame.getByRole("region", { name: "Recorded workflow graph" }).count(), 0);
+});
+
+test("edits an OpenAPI input schema and sends typed values from the start form", { timeout: 18000 }, async (t) => {
+  const workflow = createWorkflow("typed-inputs", "Typed inputs");
+  workflow.steps.find(({ kind }) => kind === "decision").prompt = "Check the review.";
+  const schema = {
+    type: "object", required: ["pr", "publish"],
+    properties: { pr: { type: "integer", title: "Pull request" }, publish: { type: "boolean", title: "Publish" },
+      paths: { type: "array", title: "Paths", items: { type: "string" } } },
+  };
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:900px"></iframe>
+    <script>
+      window.addEventListener("message", ({ data, source }) => {
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} });
+        if (data.type === "workflow.save") {
+          window.saved = data.workflow;
+          reply({ type: "workflow.saved", ok: true });
+        }
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "agent-a", label: "Agent A" }] });
+        if (data.type === "run.start") window.started = data.options;
+      });
+    </script>
+  ` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  await frame.getByRole("button", { name: "Workflow settings" }).click();
+  await frame.getByText("OpenAPI 3.1 input schema", { exact: true }).click();
+  const editor = frame.getByRole("textbox", { name: "Schema JSON" });
+  await editor.fill("{");
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await frame.getByRole("alert").filter({ hasText: "Enter a valid JSON schema." }).first().waitFor();
+  assert.equal(await page.evaluate(() => window.saved), undefined);
+  await editor.fill(JSON.stringify(schema));
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await page.waitForFunction(() => window.saved);
+  assert.deepEqual(await page.evaluate(() => window.saved.inputSchema), schema);
+  await frame.getByRole("button", { name: "Run", exact: true }).click();
+  const start = frame.getByRole("button", { name: "Start workflow" });
+  assert.equal(await start.isDisabled(), true);
+  await frame.getByRole("spinbutton", { name: "Pull request" }).fill("2923");
+  await frame.getByRole("combobox", { name: "Publish" }).selectOption("false");
+  await frame.getByRole("textbox", { name: "Paths" }).fill('["src","tests"]');
+  await start.click();
+  await page.waitForFunction(() => window.started);
+  assert.deepEqual(await page.evaluate(() => window.started.inputs), { pr: 2923, publish: false, paths: ["src", "tests"] });
 });
 
 test("keeps shortcut branches and retry returns clear of cards", { timeout: 25000 }, async (t) => {

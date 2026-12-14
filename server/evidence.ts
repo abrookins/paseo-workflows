@@ -1,4 +1,5 @@
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
+import type { InputValue, InputValues } from "../shared/workflow.ts";
 
 export type Turn = { id: string; items: AgentTimelineItem[] };
 
@@ -26,11 +27,30 @@ export function historyValues(values: Record<string, string>, redact = scrub) {
   return Object.fromEntries(Object.entries(values).map(([name, value]) => [name, historyValue(name, value, redact)]));
 }
 
-export function historyRedactor(fields: Record<string, string>[]) {
-  const secrets = [...new Set(fields.flatMap((field) =>
-    Object.entries(field).flatMap(([name, value]) => value && sensitiveField(name) ? [value] : [])))]
-    .sort((a, b) => b.length - a.length);
-  return (text: string) => scrub(secrets.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text));
+export function historyInputValue(name: string, value: InputValue, redact = scrub): InputValue {
+  if (typeof value === "string") return historyValue(name, value, redact);
+  if (sensitiveField(name)) return "[redacted]";
+  if (Array.isArray(value)) return value.map((entry) => historyInputValue(name, entry, redact));
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, historyInputValue(key, entry, redact)]));
+  }
+  return value;
+}
+
+export function historyRedactor(fields: InputValues[]) {
+  const secrets = new Set<string>();
+  function collect(value: InputValue, sensitive: boolean) {
+    if (Array.isArray(value)) value.forEach((entry) => collect(entry, sensitive));
+    else if (value !== null && typeof value === "object") {
+      for (const [key, entry] of Object.entries(value)) collect(entry, sensitive || sensitiveField(key));
+    } else if (sensitive && typeof value === "string" && value) {
+      secrets.add(value);
+      secrets.add(JSON.stringify(value).slice(1, -1));
+    }
+  }
+  fields.forEach((field) => collect(field, false));
+  const longestFirst = [...secrets].sort((a, b) => b.length - a.length);
+  return (text: string) => scrub(longestFirst.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text));
 }
 
 export function initialObjective(turn: Turn, redact = scrub) {

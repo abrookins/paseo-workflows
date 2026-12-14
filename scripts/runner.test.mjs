@@ -95,6 +95,49 @@ test("keeps the step and turn log after another run in the same session", async 
   assert.equal(new Set(log.events.map(({ id }) => id)).size, log.events.length);
 });
 
+test("validates OpenAPI input schemas and keeps JSON values through execution and history", async (t) => {
+  const f = fixture(t);
+  const schema = {
+    $schema: "https://spec.openapis.org/oas/3.1/dialect/base",
+    type: "object", additionalProperties: false, required: ["pr", "publish", "options"],
+    properties: {
+      pr: { type: "integer", minimum: 1 },
+      publish: { type: "boolean" },
+      options: { $ref: "#/$defs/options" },
+      note: { type: "string" },
+    },
+    $defs: { options: { type: "object", properties: {
+      url: { type: "string", format: "uri" },
+      paths: { type: "array", items: { type: "string" } },
+      token: { type: "string" },
+      depth: { type: ["integer", "null"] },
+    } } },
+  };
+  f.workflow.inputSchema = { ...schema, properties: { pr: { type: "typo" } } };
+  assert.throws(() => f.store.saveDefinition(f.workflow, null), /Invalid workflow input schema/);
+  assert.deepEqual(f.store.definitions(() => []), []);
+  f.workflow.inputSchema = schema;
+  f.workflow.steps.find(({ kind }) => kind === "agent").input =
+    "Review {{input.pr}}. Publish {{input.publish}}. Options {{input.options}}. Note {{input.note}}.";
+  const saved = f.store.saveDefinition(f.workflow, null);
+  assert.deepEqual(f.store.definition(saved.id).workflow.inputSchema, schema);
+  await assert.rejects(f.start(), /must have required property 'pr'/);
+  await assert.rejects(f.start({ inputs: { pr: "123", publish: false, options: {} } }), /\/pr must be integer/);
+  await assert.rejects(f.start({ inputs: { pr: 0, publish: false, options: { url: "bad" }, extra: true } }),
+    /does not allow 'extra'.*\/pr must be >= 1.*\/options\/url must match format/);
+  assert.equal(f.runner.get(agentId), null);
+  assert.deepEqual(f.messages, []);
+
+  const inputs = { pr: 123, publish: false, options: { depth: null, paths: ["src"], token: "typed-fixture-token" } };
+  const run = await f.start({ inputs });
+  assert.equal(f.messages[0].text, `Review 123. Publish false. Options ${JSON.stringify(inputs.options)}. Note .`);
+  await f.complete("typed", "MEASURED_RESULT typed-fixture-token");
+  const log = new Store(f.directory).historyLog(f.workflow.id, agentId, run.id);
+  assert.deepEqual(log.inputs, { ...inputs, options: { ...inputs.options, token: "[redacted]" } });
+  assert.equal(log.events.find(({ bindings }) => bindings).bindings["input.publish"], "false");
+  assert.doesNotMatch(JSON.stringify(log), /typed-fixture-token/);
+});
+
 test("observes the already-running turn or the next turn without sending input", async (t) => {
   const f = fixture(t);
   f.activate("t1");

@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import { historyLogSchema, historyRunSchema, isRunning, storedRunSchema, type StoredRun } from "../shared/run.ts";
 import { workflowSchema, type Workflow } from "../shared/workflow.ts";
-import { historyRedactor, historyValues } from "./evidence.ts";
+import { historyInputValue, historyRedactor, historyValues } from "./evidence.ts";
+import { compileInputSchema } from "./inputs.ts";
 
 const definitionsSchema = z.array(workflowSchema).max(100);
 
@@ -45,6 +46,7 @@ export class Store {
       throw new Error("This workflow changed in another editor. Reopen it before saving.");
     }
     if (!workflow.title.trim()) throw new Error("Give the workflow a name.");
+    compileInputSchema(workflow.inputSchema);
     const next = current
       ? workflows.map((entry) => entry.id === workflow.id ? workflow : entry)
       : [...workflows, workflow];
@@ -144,7 +146,7 @@ function describeLog(run: StoredRun) {
   };
   return {
     ...describeRun(run), workflow, events: run.events, steps: workflow.steps.map(({ id, title }) => ({ id, title })),
-    inputs: historyValues(run.inputs, redact),
+    inputs: Object.fromEntries(Object.entries(run.inputs).map(([name, value]) => [name, historyInputValue(name, value, redact)])),
     results: Object.fromEntries(Object.entries(run.results).map(([id, values]) => [id, historyValues(values, redact)])),
     objective: redact(run.objective),
   };

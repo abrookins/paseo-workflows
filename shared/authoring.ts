@@ -1,4 +1,5 @@
-import { loopRoutes, routes, workflowSchema, type Step, type Workflow, type draftWorkflowSchema } from "./workflow.ts";
+import { loopRoutes, routes, workflowSchema, type InputValue, type InputValues, type Step, type Workflow, type draftWorkflowSchema } from "./workflow.ts";
+import { inputFields, inputText } from "./inputs.ts";
 import type { z } from "zod";
 
 export type WorkflowDraft = z.output<typeof draftWorkflowSchema>;
@@ -47,15 +48,15 @@ export function arrangeWorkflow(draft: WorkflowDraft, preserve = false): Workflo
 
 const variable = /\{\{\s*(input\.[\w-]+|step\.[\w-]+\.[\w-]+)\s*\}\}/g;
 
-export function renderText(text: string, inputs: Record<string, string>, results: Record<string, Record<string, string>>,
-  format?: (name: string, value: string) => string) {
+export function renderText(text: string, inputs: InputValues, results: Record<string, Record<string, string>>,
+  format?: (name: string, value: InputValue) => string) {
   const rendered = text.replace(variable, (_, name: string) => {
     const [kind, id, field] = name.split(".");
     const values = kind === "input" ? inputs : Object.hasOwn(results, id) ? results[id] : {};
     const key = kind === "input" ? id : field;
     if (!Object.hasOwn(values, key)) throw new Error(`No value is available for ${name}.`);
     const value = values[key];
-    return format ? format(name, value) : value;
+    return format ? format(name, value) : inputText(value);
   });
   if (!format && rendered.length > 50000) throw new Error("The rendered step text exceeds 50,000 characters.");
   return rendered;
@@ -67,7 +68,7 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
   const visited = new Set<string>();
   const diagnostics: Diagnostic[] = [];
   const steps = new Map(workflow.steps.map((step) => [step.id, step]));
-  const inputs = new Set(workflow.inputs?.map(({ name }) => name));
+  const inputs = new Set(inputFields(workflow).map(({ name }) => name));
   if (!workflow.title.trim()) diagnostics.push({ severity: "error", message: "Give the workflow a name." });
   while (pending.length) {
     const id = pending.pop()!;

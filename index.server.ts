@@ -9,6 +9,7 @@ import { credentialSettings, workflowSettings } from "./shared/settings";
 import { draftWorkflowSchema, exampleWorkflow } from "./shared/workflow";
 import { apiKey, openai, verifyOpenAIFile } from "./server/openai";
 import { scrub } from "./server/evidence";
+import { compileInputSchema } from "./server/inputs";
 import { Runner, type AgentPort } from "./server/runner";
 import { simulate, simulationSchema } from "./server/simulate";
 import { Store } from "./server/store";
@@ -146,7 +147,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const create = defineAgentTool({
     name: "workflows_create",
-    description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End.",
+    description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End. For typed run inputs, declare properties and required in an OpenAPI 3.1 object inputSchema and reference them as {{input.name}}.",
     input: z.object({ workflow: draftWorkflowSchema }),
     async execute({ workflow }) {
       await definitions();
@@ -177,6 +178,11 @@ export default function contribute(server: PluginServerContext) {
       await definitions();
       const workflow = input.workflow ? arrangeWorkflow(input.workflow, true) : store.definition(input.workflowId!).workflow;
       const diagnostics = preflight(workflow, input.simulation?.stepId);
+      try {
+        compileInputSchema(workflow.inputSchema);
+      } catch (error) {
+        diagnostics.push({ severity: "error", message: error instanceof Error ? error.message : String(error) });
+      }
       const simulation = input.simulation && !diagnostics.some(({ severity }) => severity === "error")
         ? await simulate(workflow, input.simulation) : undefined;
       const diagram = workflowDiagram(workflow);

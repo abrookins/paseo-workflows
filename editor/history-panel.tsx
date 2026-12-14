@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import type { z } from "zod";
 import { historyLogSchema, historyPageSchema, isRunning, type RunEvent } from "../shared/run";
+import { inputText } from "../shared/inputs";
+import type { InputValues } from "../shared/workflow";
 import { routes } from "../shared/workflow";
 import { Graph } from "./graph";
 
@@ -172,11 +174,11 @@ function EventLog({ log }: { log: Log }) {
   </>;
 }
 
-function Values({ values }: { values: Record<string, string> }) {
+function Values({ values }: { values: InputValues }) {
   return <dl className="history-values">
     {Object.entries(values).map(([key, value]) => <div key={key}>
       <dt><code>{key}</code></dt>
-      <dd>{value || <span className="help">Empty</span>}</dd>
+      <dd>{value === "" ? <span className="help">Empty</span> : inputText(value, 2)}</dd>
     </div>)}
   </dl>;
 }

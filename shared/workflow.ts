@@ -10,6 +10,14 @@ const next = z.string().nullable();
 const retries = z.number().int().min(0).max(100);
 export const fieldName = z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/);
 export const fieldValues = z.record(fieldName, z.string().max(4000));
+const inputValue = z.json();
+export const inputValues = z.record(fieldName, inputValue);
+export const inputSchema = z.object({
+  type: z.literal("object"),
+  properties: z.record(fieldName, inputValue).optional(),
+}).catchall(inputValue);
+export type InputValue = z.output<typeof inputValue>;
+export type InputValues = z.output<typeof inputValues>;
 const fields = z.array(fieldName).max(12).refine((names) => new Set(names).size === names.length, "Use distinct field names.");
 export const decisionFields = {
   prompt: z.string().max(20000),
@@ -38,6 +46,7 @@ const workflowFields = {
   defaultRetries: retries,
   inputs: z.array(z.object({ name: fieldName, label: z.string().min(1).max(100), required: z.boolean().optional() })).max(12)
     .refine((inputs) => new Set(inputs.map(({ name }) => name)).size === inputs.length, "Use distinct input names.").optional(),
+  inputSchema: inputSchema.optional(),
 };
 export const draftWorkflowSchema = z.object({
   ...workflowFields,

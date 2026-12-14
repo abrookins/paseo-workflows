@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { isRunning, type checkpointReplySchema, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
 import { preflight, renderText } from "../shared/authoring.ts";
+import { inputText } from "../shared/inputs.ts";
 import { defaultRetryMessage, fieldValues, retryLimit, waitsForTurnOnEntry, type Workflow } from "../shared/workflow.ts";
-import { belongsToPrompt, evidence, historyRedactor, historyValue, historyValues, initialObjective, scrub, type Turn } from "./evidence.ts";
+import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyValues, initialObjective, scrub, type Turn } from "./evidence.ts";
+import { validateInputs } from "./inputs.ts";
 import type { Judge } from "./openai.ts";
 import type { Store } from "./store.ts";
 import type { z } from "zod";
@@ -47,11 +49,7 @@ export class Runner {
     if (!stepId) throw new Error("Choose a step to start from.");
     const invalid = preflight(workflow, stepId).find(({ severity }) => severity === "error");
     if (invalid) throw new Error(invalid.message);
-    const inputs = Object.fromEntries((workflow.inputs ?? []).map(({ name, label, required }) => {
-      const value = Object.hasOwn(options.inputs, name) ? options.inputs[name] : "";
-      if (required && !value.trim()) throw new Error(`Enter ${label} before running the workflow.`);
-      return [name, value];
-    }));
+    const inputs = validateInputs(workflow, options.inputs);
     const snapshot = await agent.snapshot();
     const entry = workflow.steps.find(({ id }) => id === stepId);
     if (snapshot.blocked || (snapshot.turnId && !options.silent && !waitsForTurnOnEntry(workflow, entry))) {
@@ -358,11 +356,13 @@ export class Runner {
 }
 
 function renderPrompt(run: StoredRun, template: string) {
-  const text = renderText(template, run.inputs, run.results);
+  const optionalFields = Object.keys(run.workflow.inputSchema?.properties ?? {});
+  const inputs = { ...Object.fromEntries(optionalFields.map((name) => [name, ""])), ...run.inputs };
+  const text = renderText(template, inputs, run.results);
   const bindings: Record<string, string> = {};
   const redact = redactForRun(run);
-  const redacted = renderText(template, run.inputs, run.results, (name, value) => {
-    bindings[name] = historyValue(name, value, redact);
+  const redacted = renderText(template, inputs, run.results, (name, value) => {
+    bindings[name] = inputText(historyInputValue(name, value, redact));
     return bindings[name];
   });
   return { text, record: { prompt: redact(redacted).slice(0, 50000), bindings: Object.keys(bindings).length ? bindings : undefined } };

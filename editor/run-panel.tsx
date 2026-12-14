@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { isRunning, runSummarySchema, type RunSummary } from "../shared/run";
 import { stepTypes, waitsForTurnOnEntry, type Workflow } from "../shared/workflow";
 import { preflight } from "../shared/authoring";
+import { inputFields, readInputFields } from "../shared/inputs";
 
 const send = (message: object) => window.parent.postMessage(message, "*");
 type Agent = { id: string; label: string; running: boolean };
@@ -15,7 +16,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
   const [silent, setSilent] = useState(false);
   const [includeToolOutput, setIncludeToolOutput] = useState(false);
   const [objective, setObjective] = useState("");
-  const [inputs, setInputs] = useState<Record<string, string>>({});
+  const [inputDraft, setInputDraft] = useState<Record<string, string>>({});
   const [result, setResult] = useState<RunSummary | null>(null);
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
@@ -57,7 +58,8 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
   const waitsForTurn = waitsForTurnOnEntry(workflow, workflow.steps.find(({ id }) => id === stepId));
   const needsSilentStart = Boolean(chosen?.running && !waitsForTurn && !silent);
   const invalid = preflight(workflow, stepId).find(({ severity }) => severity === "error");
-  const missingInput = workflow.inputs?.some(({ name, required }) => required && !(inputs[name] ?? "").trim());
+  const fields = inputFields(workflow);
+  const { inputs, missing, error: inputError } = readInputFields(fields, inputDraft, Boolean(workflow.inputSchema));
   return <>
     <div className="inspector-head">
       <div><span className="eyebrow">WORKFLOW</span><h2>Run workflow</h2></div>
@@ -85,12 +87,20 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
       <label className="field">Objective <textarea rows={3} maxLength={12000} value={objective}
         placeholder="Optional context for the judge"
         onChange={(event) => setObjective(event.target.value)} /></label>
-      {Boolean(workflow.inputs?.length) && <fieldset className="run-inputs">
+      {fields.length > 0 && <fieldset className="run-inputs">
         <legend>Workflow inputs</legend>
-        {workflow.inputs?.map(({ name, label, required }) => <label key={name} className="field">{label}
-          <textarea rows={2} value={inputs[name] ?? ""} required={required} maxLength={4000}
-            onChange={(event) => setInputs((previous) => ({ ...previous, [name]: event.target.value }))} />
-        </label>)}
+        {fields.map(({ name, label, required, kind, description }) => {
+          const value = Object.hasOwn(inputDraft, name) ? inputDraft[name] : "";
+          const change = (event: { target: { value: string } }) => setInputDraft((previous) => ({ ...previous, [name]: event.target.value }));
+          return <label key={name} className="field">{label}
+            {kind === "boolean" ? <select value={value} required={required} onChange={change}>
+              <option value="">Choose…</option><option value="true">True</option><option value="false">False</option>
+            </select> : kind === "number" ? <input type="number" step="any" value={value} required={required} onChange={change} />
+              : <textarea rows={2} value={value} required={required} placeholder={kind === "json" ? "JSON value" : undefined}
+                maxLength={workflow.inputSchema ? 48000 : 4000} onChange={change} />}
+            {description && <span className="help">{description}</span>}
+          </label>;
+        })}
       </fieldset>}
       <label className="switch"><input type="checkbox" checked={includeToolOutput}
         onChange={(event) => setIncludeToolOutput(event.target.checked)} /> Include shell output excerpts</label>
@@ -98,7 +108,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
       {!saved && <p className="help">Save the workflow before starting it.</p>}
       {needsSilentStart && <p className="help">Choose silent start to attach to this running agent.</p>}
       {invalid && !running && <p className="run-error" role="status">{invalid.message}</p>}
-      {error && <p className="run-error" role="alert">{error}</p>}
+      {(inputError || error) && <p className="run-error" role="alert">{inputError || error}</p>}
       {running
         ? <button type="button" className="button danger" disabled={working} onClick={() => {
           if (!active) return;
@@ -106,7 +116,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
           setError("");
           send({ type: "run.stop", agentId, id: active.id });
         }}>Stop workflow</button>
-        : <button type="button" className="button accent" disabled={!saved || !agentId || working || needsSilentStart || Boolean(invalid) || missingInput}
+        : <button type="button" className="button accent" disabled={!saved || !agentId || working || needsSilentStart || Boolean(invalid || inputError) || missing}
           onClick={() => {
             setWorking(true);
             setError("");

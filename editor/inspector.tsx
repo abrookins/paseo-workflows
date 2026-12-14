@@ -9,7 +9,7 @@ const descriptions: Record<StepKind, string> = {
   end: "Complete the workflow.",
 };
 
-export function Inspector({ workflow, step, update, connect, add, newId, remove, defaults, rename, setInputs, close }: {
+export function Inspector({ workflow, step, update, connect, add, newId, remove, defaults, rename, setInputs, schemaText, schemaError, editInputSchema, close }: {
   workflow: Workflow;
   step?: Step;
   update: (step: Step) => void;
@@ -20,6 +20,9 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
   defaults: (count: number) => void;
   rename: (title: string) => void;
   setInputs: (inputs: NonNullable<Workflow["inputs"]>) => void;
+  schemaText: string;
+  schemaError?: string;
+  editInputSchema: (text: string) => void;
   close: () => void;
 }) {
   if (!step) return <>
@@ -35,15 +38,15 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
     </div>
     <div className="section">
       <div className="section-head"><h3>Run inputs</h3>
-        <button type="button" className="button small" disabled={(workflow.inputs?.length ?? 0) >= 12} onClick={() => {
+        {!workflow.inputSchema && <button type="button" className="button small" disabled={(workflow.inputs?.length ?? 0) >= 12} onClick={() => {
           const inputs = workflow.inputs ?? [];
           const name = Array.from({ length: 12 }, (_, i) => `input-${i + 1}`)
             .find((entry) => !inputs.some((input) => input.name === entry))!;
           setInputs([...inputs, { name, label: "New input", required: true }]);
-        }}>Add input</button>
+        }}>Add input</button>}
       </div>
       <p className="help">Use {"{{input.name}}"} in a step’s instructions.</p>
-      {workflow.inputs?.map((input, index, inputs) => <div className="route" key={index}>
+      {!workflow.inputSchema && workflow.inputs?.map((input, index, inputs) => <div className="route" key={index}>
         <label className="field">Input name<input value={input.name} pattern="[a-z][a-z0-9_\-]{0,39}" maxLength={40}
           onChange={(event) => setInputs(inputs.map((item, i) => i === index ? { ...item, name: event.target.value } : item))} /></label>
         <label className="field">Input label<input value={input.label} maxLength={100}
@@ -52,6 +55,13 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
           onChange={(event) => setInputs(inputs.map((item, i) => i === index ? { ...item, required: event.target.checked } : item))} /> Required</label>
         <button type="button" className="button small" onClick={() => setInputs(inputs.filter((_, i) => i !== index))}>Remove input</button>
       </div>)}
+      <details open={Boolean(workflow.inputSchema || schemaText)}>
+        <summary>OpenAPI 3.1 input schema</summary>
+        <label className="field">Schema JSON<textarea rows={9} value={schemaText} spellCheck={false}
+          placeholder={'{"type":"object","properties":{"pr":{"type":"integer","minimum":1}},"required":["pr"]}'}
+          onChange={(event) => editInputSchema(event.target.value)} /></label>
+        {schemaError && <p className="run-error" role="alert">{schemaError}</p>}
+      </details>
     </div>
   </>;
 
