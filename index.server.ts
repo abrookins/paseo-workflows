@@ -2,12 +2,15 @@ import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { getRun, getRunLog, listRunHistory, listWorkflows, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
+import { answerCheckpoint, getRun, getRunLog, listRunHistory, listWorkflows, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
+import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring";
 import { runOptionsSchema, runSummarySchema, type RunOptions } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
-import { exampleWorkflow, workflowSchema } from "./shared/workflow";
+import { draftWorkflowSchema, exampleWorkflow } from "./shared/workflow";
 import { apiKey, openai, verifyOpenAIFile } from "./server/openai";
+import { scrub } from "./server/evidence";
 import { Runner, type AgentPort } from "./server/runner";
+import { simulate, simulationSchema } from "./server/simulate";
 import { Store } from "./server/store";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -47,7 +50,8 @@ export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const store = new Store(process.env.WORKFLOWS_STATE_DIR || join(home, "workflows"));
   store.restore();
-  const runner = new Runner(store, openai(() => apiKey(envFile)));
+  const judge = openai(() => apiKey(envFile));
+  const runner = new Runner(store, judge);
   let seeded: Promise<unknown> | undefined;
 
   async function definitions() {
@@ -62,13 +66,21 @@ export default function contribute(server: PluginServerContext) {
     return store.definitions(() => [exampleWorkflow()]);
   }
 
-  async function start(options: RunOptions, paseo: Paseo) {
-    const definition = (await definitions()).find(({ id }) => id === options.workflowId);
-    if (!definition) throw new Error("Save the workflow before running it.");
+  async function loadCredentials() {
     const credentialState = await credentials.read();
     envFile = credentialState.status === "ready" ? credentialState.values.envFile : "";
     apiKey(envFile);
-    return runSummarySchema.parse(await runner.start(definition, options, agentPort(paseo, options.agentId)));
+  }
+
+  function summarize(run: NonNullable<ReturnType<Runner["get"]>>) {
+    return runSummarySchema.parse({ ...run, events: run.events.map(({ judgment, prompt, ...event }) => event) });
+  }
+
+  async function start(options: RunOptions, paseo: Paseo) {
+    const definition = (await definitions()).find(({ id }) => id === options.workflowId);
+    if (!definition) throw new Error("Save the workflow before running it.");
+    await loadCredentials();
+    return summarize(await runner.start(definition, options, agentPort(paseo, options.agentId)));
   }
 
   server.handle(verifyCredentials, ({ envFile }) => verifyOpenAIFile(envFile));
@@ -79,18 +91,32 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(getRun, ({ agentId }) => {
     const run = runner.get(agentId);
-    return run ? runSummarySchema.parse(run) : null;
+    return run ? summarize(run) : null;
   });
   server.handle(listRunHistory, ({ workflowId, cursor }) => store.history(workflowId, cursor));
   server.handle(getRunLog, ({ workflowId, agentId, runId }) => store.historyLog(workflowId, agentId, runId));
+  server.handle(reviewDecision, async ({ workflowId, agentId, runId, eventId, prompt }) => {
+    const event = store.historyLog(workflowId, agentId, runId)?.events.find(({ id }) => id === eventId);
+    if (!event?.outcome || !event.judgment) throw new Error("This decision has no saved evidence.");
+    await loadCredentials();
+    const { decision, evidence } = event.judgment;
+    const signal = new AbortController().signal;
+    if (prompt === undefined) {
+      return { text: scrub(await judge.explain(decision, event.outcome.label, evidence, signal)) };
+    }
+    const result = await judge.decide({ ...decision, prompt }, evidence, signal);
+    return { text: decision.outcomes.find(({ id }) => id === result.outcomeId)!.label, confidence: result.confidence };
+  });
   server.handle(startWorkflow, (options, { paseo }) => start(options, paseo));
+  server.handle(answerCheckpoint, async (input, { paseo }) =>
+    summarize(await runner.answerCheckpoint(input, agentPort(paseo, input.agentId))));
   server.handle(stopRun, async ({ agentId, id }, { paseo }) => {
     const run = runner.stop(agentId, id);
     if (run.status === "stopped" && run.messageId) {
       // Only withdraw this workflow's message if a concurrent user turn left it queued.
       await paseo.agents.ref(agentId).queue.withdraw(run.messageId).catch(() => undefined);
     }
-    return runSummarySchema.parse(run);
+    return summarize(run);
   });
 
   const list = defineAgentTool({
@@ -102,24 +128,66 @@ export default function contribute(server: PluginServerContext) {
       })) };
     },
   });
+  const workflowId = z.string().min(1).max(100);
+  const describe = (id: string) => {
+    const saved = store.definition(id);
+    return { ...saved, workflowId: id, openCommand: `/workflows ${id}`, diagnostics: preflight(saved.workflow) };
+  };
+  const get = defineAgentTool({
+    name: "workflows_get",
+    description: "Read a saved workflow's full graph, instructions, coordinates, preflight diagnostics and current revision.",
+    input: z.object({ workflowId }),
+    async execute({ workflowId }) {
+      await definitions();
+      return { structuredContent: describe(workflowId) };
+    },
+  });
   const create = defineAgentTool({
     name: "workflows_create",
     description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End.",
-    input: z.object({ workflow: workflowSchema }),
+    input: z.object({ workflow: draftWorkflowSchema }),
     async execute({ workflow }) {
       await definitions();
-      const saved = store.saveDefinition(workflow, null);
-      const openCommand = `/workflows ${saved.id}`;
+      const saved = store.saveDefinition(arrangeWorkflow(workflow, true), null);
+      const result = describe(saved.id);
       return {
-        text: `Saved workflow "${saved.title}". Review it in Paseo with ${openCommand}.`,
-        structuredContent: { workflowId: saved.id, openCommand },
+        text: `Saved workflow "${saved.title}". Review it in Paseo with ${result.openCommand}.`,
+        structuredContent: result,
+      };
+    },
+  });
+  const update = defineAgentTool({
+    name: "workflows_update",
+    description: "Update a saved workflow in place. Read workflows_get first, preserve the workflow and step IDs, and pass the revision you read.",
+    input: z.object({ workflow: draftWorkflowSchema, revision: z.string().regex(/^[a-f0-9]{64}$/) }),
+    async execute({ workflow, revision }) {
+      await definitions();
+      store.updateDefinition(arrangeWorkflow(workflow, true), revision);
+      return { structuredContent: describe(workflow.id) };
+    },
+  });
+  const preview = defineAgentTool({
+    name: "workflows_preview",
+    description: "Preflight a draft or saved workflow without saving or running it. Returns arranged steps, a Mermaid diagram, and optionally a simulation using supplied outcome IDs, turns, and checkpoint answers. Simulation sends no agent messages and calls no model.",
+    input: z.object({ workflowId: workflowId.optional(), workflow: draftWorkflowSchema.optional(), simulation: simulationSchema.optional() }),
+    async execute(input) {
+      if (Boolean(input.workflow) === Boolean(input.workflowId)) throw new Error("Supply a draft or a saved workflow ID.");
+      await definitions();
+      const workflow = input.workflow ? arrangeWorkflow(input.workflow, true) : store.definition(input.workflowId!).workflow;
+      const diagnostics = preflight(workflow, input.simulation?.stepId);
+      const simulation = input.simulation && !diagnostics.some(({ severity }) => severity === "error")
+        ? await simulate(workflow, input.simulation) : undefined;
+      const diagram = workflowDiagram(workflow);
+      return {
+        text: `\`\`\`mermaid\n${diagram}\n\`\`\``,
+        structuredContent: { workflow, diagnostics, diagram, simulation },
       };
     },
   });
   const observe = defineAgentTool({
     name: "workflows_observe",
     description: "At the user's request, attach a saved workflow to this agent's current turn. When the turn ends, OpenAI Luna will judge it and Paseo may send bounded follow-ups. Includes turn messages and tool status.",
-    input: runOptionsSchema.pick({ workflowId: true, stepId: true, objective: true }),
+    input: runOptionsSchema.pick({ workflowId: true, stepId: true, objective: true, inputs: true }),
     async execute(input, { paseo, agent }) {
       const run = await start({ ...input, agentId: agent.id, silent: true, includeToolOutput: false }, paseo);
       return { text: `Workflow "${run.title}" is ${run.status}.`, structuredContent: run };
@@ -130,19 +198,19 @@ export default function contribute(server: PluginServerContext) {
     input: z.object({}),
     async execute(_, { agent }) {
       const run = runner.get(agent.id);
-      return run ? { structuredContent: runSummarySchema.parse(run) } : { text: "This agent has no workflow run." };
+      return run ? { structuredContent: summarize(run) } : { text: "This agent has no workflow run." };
     },
   });
 
   const remove = [
     server.addHook("agent.open.before", async ({ request }) =>
       request.purpose === "interactive" && !request.background
-        ? { ...request, tools: [...request.tools, list, create, observe, status] } : undefined),
+        ? { ...request, tools: [...request.tools, list, get, create, update, preview, observe, status] } : undefined),
     server.addHook("agent.turn.before", async ({ agent, turnId }) => runner.turnStarted(agent.id, turnId)),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) =>
       runner.turnEnded(agent.id, turnId, outcome.kind, agentPort(paseo, agent.id))),
     server.addHook("agent.close.after", async ({ agent }) => runner.agentUnavailable(agent.id)),
-    server.addHook("agent.archive.after", async ({ agent }) => runner.agentUnavailable(agent.id)),
+    server.addHook("agent.archive.after", async ({ agent }) => runner.agentUnavailable(agent.id, true)),
   ];
   return () => {
     runner.close();

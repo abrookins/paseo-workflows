@@ -57,6 +57,34 @@ test("keeps shortcut branches and retry returns clear of cards", { timeout: 2500
   }
 });
 
+test("arranges the graph and previews a checkpoint without running an agent", { timeout: 15000 }, async (t) => {
+  const workflow = createWorkflow("checkpoint-layout", "Checkpoint layout");
+  const decision = workflow.steps.find(({ id }) => id === "decision");
+  decision.prompt = "Check the report.";
+  decision.outcomes[0].target = "consent";
+  workflow.steps.push({
+    ...stepTypes.checkpoint.create({ id: "consent", title: "Approve report", position: { x: 0, y: 0 } }),
+    message: "Is the report ready?", approved: "end", declined: "end",
+  });
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 960, height: 700 } });
+  await page.addInitScript((definition) => localStorage.setItem("paseo-workflows-preview", JSON.stringify([definition])), workflow);
+  await page.goto(new URL("../preview/index.html", import.meta.url).href);
+  await page.getByRole("button", { name: "Arrange", exact: true }).click();
+  await page.getByText("Unsaved", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Save workflow", exact: true }).click();
+  const positions = await page.evaluate(() => JSON.parse(localStorage.getItem("paseo-workflows-preview"))[0].steps.map(({ position }) => position));
+  assert.equal(new Set(positions.map(JSON.stringify)).size, workflow.steps.length);
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  await page.getByRole("button", { name: "Start preview", exact: true }).click();
+  await page.getByRole("button", { name: "End agent turn", exact: true }).click();
+  await page.getByRole("button", { name: "Pass", exact: true }).click();
+  await page.getByRole("button", { name: "Decline", exact: true }).click();
+  await page.getByText("Checkpoint declined.", { exact: true }).waitFor();
+  await page.getByText("Workflow complete.", { exact: true }).waitFor();
+});
+
 test("pans, moves and wires steps, and deletes selections on the canvas", { timeout: 25000 }, async (t) => {
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());

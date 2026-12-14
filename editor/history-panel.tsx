@@ -112,10 +112,61 @@ function EventLog({ log }: { log: Log }) {
           {event.turnId && <><dt>Turn ID</dt><dd><code>{event.turnId}</code></dd></>}
           {event.messageId && <><dt>Prompt ID</dt><dd><code>{event.messageId}</code></dd></>}
           {event.id && <><dt>Event ID</dt><dd><code>{event.id}</code></dd></>}
+          {event.checkpoint?.response && <><dt>Your response</dt><dd>{event.checkpoint.response}</dd></>}
         </dl>
+        {event.prompt && <details><summary>Sent prompt</summary><pre>{event.prompt}</pre></details>}
+        {event.judgment && event.id && <DecisionReview eventId={event.id} runId={log.id} agentId={log.agentId}
+          prompt={event.judgment.decision.prompt} evidence={event.judgment.evidence} />}
       </li>)}
     </ol>
   </>;
+}
+
+function DecisionReview({ eventId, runId, agentId, prompt, evidence }: {
+  eventId: string; runId: string; agentId: string; prompt: string; evidence: string;
+}) {
+  const [rubric, setRubric] = useState(prompt);
+  const [requestId, setRequestId] = useState("");
+  const [working, setWorking] = useState(false);
+  const [result, setResult] = useState("");
+  const [error, setError] = useState("");
+  let evidenceView = evidence;
+  try { evidenceView = JSON.stringify(JSON.parse(evidence), null, 2); } catch { /* Older evidence can be plain text. */ }
+  useEffect(() => {
+    function receive({ source, data }: MessageEvent) {
+      if (source !== window.parent || data?.type !== "history.reviewed" || data.requestId !== requestId) return;
+      setWorking(false);
+      if (typeof data.error === "string") setError(data.error);
+      else if (typeof data.result?.text === "string") setResult(
+        typeof data.result.confidence === "number" ? `${data.result.text} (${Math.round(data.result.confidence * 100)}%)` : data.result.text,
+      );
+    }
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
+  }, [requestId]);
+
+  function review(replay: boolean) {
+    const id = crypto.randomUUID();
+    setRequestId(id);
+    setWorking(true);
+    setResult("");
+    setError("");
+    send({ type: "history.review", requestId: id, agentId, runId, eventId, prompt: replay ? rubric : undefined });
+  }
+
+  return <details>
+    <summary>Review decision</summary>
+    <details><summary>Evidence sent to the judge</summary><pre>{evidenceView}</pre></details>
+    <label className="field">Test rubric<textarea rows={5} value={rubric} maxLength={20000}
+      onChange={(event) => setRubric(event.target.value)} /></label>
+    <div className="outcome-buttons">
+      <button type="button" className="button small" disabled={working} onClick={() => review(false)}>Explain from evidence</button>
+      <button type="button" className="button small" disabled={working || !rubric.trim()} onClick={() => review(true)}>Test rubric</button>
+    </div>
+    {working && <p role="status">Reading the saved evidence…</p>}
+    {result && <p role="status">{result}</p>}
+    {error && <p className="run-error" role="alert">{error}</p>}
+  </details>;
 }
 
 function formatTime(time: string | null) {

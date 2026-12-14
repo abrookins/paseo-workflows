@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { historyLogSchema, historyPageSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
+import { checkpointReplySchema, historyLogSchema, historyPageSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
 import { workflowSchema } from "./workflow.ts";
 
 const agentInput = z.object({ agentId: z.string().min(1).max(128) });
@@ -28,6 +28,9 @@ export const stopRun = defineRpc({
   input: agentInput.extend({ id: z.string().min(1).max(128) }),
   output: runSummarySchema,
 });
+export const answerCheckpoint = defineRpc({
+  name: "runs.checkpoint", input: checkpointReplySchema, output: runSummarySchema,
+});
 export const listRunHistory = defineRpc({
   name: "history.list",
   input: z.object({ workflowId: z.string().min(1).max(100), cursor: z.string().min(1).max(128).optional() }),
@@ -37,4 +40,9 @@ export const getRunLog = defineRpc({
   name: "history.log",
   input: agentInput.extend({ workflowId: z.string().min(1).max(100), runId: z.string().min(1).max(128) }),
   output: historyLogSchema.nullable(),
+});
+export const reviewDecision = defineRpc({
+  name: "history.review",
+  input: getRunLog.input.extend({ eventId: z.string().uuid(), prompt: z.string().trim().min(1).max(20000).optional() }),
+  output: z.object({ text: z.string(), confidence: z.number().optional() }),
 });

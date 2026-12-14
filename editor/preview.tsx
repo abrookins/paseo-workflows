@@ -1,11 +1,13 @@
 import { useState } from "react";
 import { defaultRetryMessage, retryLimit, type Step, type Workflow } from "../shared/workflow";
+import { preflight } from "../shared/authoring";
 
 export function Preview({ workflow, close }: { workflow: Workflow; close: () => void }) {
   const first = workflow.steps.find(({ kind }) => kind === "start")!;
   const [from, setFrom] = useState(first.id);
   const [silent, setSilent] = useState(false);
   const [run, setRun] = useState<{ current: Step | null; counts: Record<string, number>; history: string[] } | null>(null);
+  const diagnostics = preflight(workflow, from);
 
   function advance(target: string | null, counts: Record<string, number>, entries: string[], observe = false) {
     const history = [...entries];
@@ -25,6 +27,11 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
         const limit = retryLimit(workflow, current);
         const used = counts[current.id] ?? 0;
         if (used >= limit) {
+          if (current.exhausted) {
+            history.push(`Reached the retry limit (${limit}). Following the exhaustion route.`);
+            target = current.exhausted;
+            continue;
+          }
           setRun({ current: null, counts, history: [...history, `Stopped at the retry limit (${limit}).`] });
           return;
         }
@@ -42,6 +49,7 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
           : `Agent input · ${current.input}`,
       );
       if (current.kind === "decision") history.push(`${current.title} · awaiting a simulated Luna outcome.`);
+      if (current.kind === "checkpoint") history.push(`${current.title} · awaiting your simulated decision.`);
       if (current.kind === "end") history.push("Workflow complete.");
       setRun({ current, counts, history });
       return;
@@ -64,6 +72,9 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
       <button className="button accent" type="button" onClick={() => advance(from, {}, [], silent)}>
         {run ? "Restart preview" : "Start preview"}
       </button>
+      {diagnostics.length > 0 && <ul className="run-history" aria-label="Preflight results">
+        {diagnostics.map(({ message, severity }, index) => <li key={index} className={severity === "error" ? "run-error" : "help"}>{message}</li>)}
+      </ul>}
     </div>
     {run && <div className="section">
       <h3>Run history</h3>
@@ -76,6 +87,12 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
       {run.current?.kind === "decision" && <div className="outcome-buttons">
         {run.current.outcomes.map((route) => <button className="button" type="button" key={route.id}
           onClick={() => advance(route.target, run.counts, [...run.history, `Decision · ${route.label}`])}>{route.label}</button>)}
+      </div>}
+      {run.current?.kind === "checkpoint" && <div className="outcome-buttons">
+        {(["approved", "declined"] as const).map((choice) => <button type="button" className="button" key={choice}
+          onClick={() => run.current?.kind === "checkpoint" && advance(run.current[choice], run.counts, [...run.history, `Checkpoint ${choice}.`])}>
+          {choice === "approved" ? "Approve" : "Decline"}
+        </button>)}
       </div>}
     </div>}
   </>;

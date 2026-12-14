@@ -1,9 +1,11 @@
 import { useAgent, useRpc, type PluginComposerPillItemProps, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
 import { ComposerPill, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Pressable, Text, View } from "react-native";
-import { getRun, startWorkflow, stopRun } from "../shared/contracts";
-import { isRunning } from "../shared/run";
+import { useState } from "react";
+import { Pressable, Text, TextInput, View } from "react-native";
+import { answerCheckpoint, getRun, startWorkflow, stopRun } from "../shared/contracts";
+import { isRunning, type RunOptions } from "../shared/run";
+import { stepTypes, waitsForTurnOnEntry } from "../shared/workflow";
 import { useWorkflows } from "./builder";
 
 export function SessionRunPill({ openPopover }: PluginComposerPillItemProps) {
@@ -12,12 +14,17 @@ export function SessionRunPill({ openPopover }: PluginComposerPillItemProps) {
 
 function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const status = useAgent(agentId, (agent) => agent.status);
-  const silent = status === "running";
-  const available = silent || status === "idle";
+  const running = status === "running";
+  const available = running || status === "idle";
   const workflows = useWorkflows(host.id);
+  const [workflowId, setWorkflowId] = useState<string>();
+  const [inputs, setInputs] = useState<RunOptions["inputs"]>({});
+  const [response, setResponse] = useState("");
+  const workflow = workflows.data?.find(({ id }) => id === workflowId);
   const lookup = useRpc(getRun);
   const start = useRpc(startWorkflow);
   const stop = useRpc(stopRun);
+  const answer = useRpc(answerCheckpoint);
   const queryClient = useQueryClient();
   const queryKey = ["workflow-session-run", host.id, agentId];
   const run = useQuery({
@@ -26,9 +33,10 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
     refetchInterval: ({ state }) => state.data && isRunning(state.data.status) ? 1500 : false,
   });
   const action = useMutation({
-    mutationFn: (request: { workflowId: string; silent: boolean } | { runId: string }) => "runId" in request
-      ? stop({ agentId, id: request.runId })
-      : start({ agentId, ...request }),
+    mutationFn: (request: Pick<RunOptions, "workflowId" | "stepId" | "silent" | "inputs"> | { runId: string }
+      | { runId: string; checkpointId: string; choice: "approved" | "declined"; response: string }) => "checkpointId" in request
+        ? answer({ agentId, ...request })
+        : "runId" in request ? stop({ agentId, id: request.runId }) : start({ agentId, ...request }),
     onSuccess: async (result) => {
       await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, result);
@@ -40,6 +48,8 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const current = run.data;
   const active = current && isRunning(current.status);
   const disabled = !available || !run.isSuccess || action.isPending;
+  const missingInput = workflow?.inputs?.some(({ name, required }) => required && !(inputs[name] ?? "").trim());
+  const inputStyle = { color: colors.foreground, backgroundColor: colors.surface2, padding: 8, borderRadius: 6, minHeight: 44 };
   const hint = status === null ? "Loading session…" : "This session isn’t ready to run a workflow.";
 
   return <ScrollView style={{ maxHeight: 360, backgroundColor: colors.surface0 }} contentContainerStyle={{ padding: 12, gap: 8 }}>
@@ -47,6 +57,20 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
     {current && <View style={{ padding: 10, gap: 4, borderRadius: 6, backgroundColor: colors.surface1 }}>
       <Text style={{ color: colors.foreground, fontWeight: "600" }}>{current.title}</Text>
       <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{current.events.at(-1)?.text ?? current.status}</Text>
+      {current.status === "awaiting-input" && current.checkpoint && <>
+        <Text style={{ color: colors.foreground }}>{current.checkpoint.message}</Text>
+        <TextInput accessibilityLabel="Checkpoint response" placeholder="Response" value={response} onChangeText={setResponse}
+          maxLength={4000} multiline style={inputStyle} />
+        {(["approved", "declined"] as const).map((choice) => <Pressable key={choice} accessibilityRole="button"
+          disabled={action.isPending || status !== "idle"} style={{ paddingVertical: 8 }} onPress={() => {
+            if (!current.checkpoint) return;
+            action.mutate({ runId: current.id, checkpointId: current.checkpoint.id, choice, response }, {
+              onSuccess: () => setResponse(""),
+            });
+          }}>
+          <Text style={{ color: colors.accent }}>{choice === "approved" ? "Approve and continue" : "Decline"}</Text>
+        </Pressable>)}
+      </>}
       {active && <Pressable accessibilityRole="button" accessibilityState={{ disabled: action.isPending }}
         disabled={action.isPending} onPress={() => action.mutate({ runId: current.id })} style={{ paddingVertical: 8 }}>
         <Text style={{ color: colors.statusDanger }}>Stop workflow</Text>
@@ -61,18 +85,42 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
       {workflows.isPending && <Text style={{ color: colors.foregroundMuted }}>Loading workflows…</Text>}
       {workflows.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>Could not load workflows.</Text>}
       {workflows.data?.length === 0 && <Text style={{ color: colors.foregroundMuted }}>Save a workflow to run it here.</Text>}
-      {workflows.data?.map((workflow) => {
-        const title = workflow.title || workflow.id;
-        return <Pressable key={workflow.id} accessibilityRole="button"
-          accessibilityLabel={silent ? `Observe this turn with ${title}` : `Run ${title} in this session`}
-          accessibilityState={{ disabled }} disabled={disabled} onPress={() => action.mutate({ workflowId: workflow.id, silent })}
+      {workflow && <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+        <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", flexShrink: 1 }}>
+          Start at · {workflow.title || workflow.id}
+        </Text>
+        <Pressable accessibilityRole="button" disabled={action.isPending} onPress={() => {
+          action.reset();
+          setWorkflowId(undefined);
+          setInputs({});
+        }} style={{ minHeight: 44, justifyContent: "center" }}>
+          <Text style={{ color: colors.accent }}>Change workflow</Text>
+        </Pressable>
+      </View>}
+      {workflow?.inputs?.map(({ name, label }) => <View key={name} style={{ gap: 4 }}>
+        <Text style={{ color: colors.foreground }}>{label}</Text>
+        <TextInput accessibilityLabel={label} value={inputs[name] ?? ""} maxLength={4000} multiline style={inputStyle}
+          onChangeText={(value) => setInputs((previous) => ({ ...previous, [name]: value }))} />
+      </View>)}
+      {(workflow?.steps ?? workflows.data)?.map((entry) => {
+        const step = "kind" in entry ? entry : undefined;
+        const title = entry.title || (step ? stepTypes[step.kind].label : entry.id);
+        const waitsForTurn = workflow && waitsForTurnOnEntry(workflow, step);
+        const label = step ? waitsForTurn ? "Wait for turn" : running ? "Observe turn" : "Run now" : "Choose step";
+        const blocked = disabled || Boolean(step && missingInput);
+        return <Pressable key={entry.id} accessibilityRole="button"
+          accessibilityLabel={step ? `Start at ${title} · ${label}` : `Choose ${title}`}
+          accessibilityState={{ disabled: blocked }} disabled={blocked} onPress={() => {
+            if (workflow && step) action.mutate({ workflowId: workflow.id, stepId: step.id, silent: running && !waitsForTurn, inputs });
+            else setWorkflowId(entry.id);
+          }}
           style={({ pressed }) => ({
             flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12,
-            padding: 10, minHeight: 44, borderRadius: 6, opacity: disabled ? 0.55 : 1,
+            padding: 10, minHeight: 44, borderRadius: 6, opacity: blocked ? 0.55 : 1,
             backgroundColor: pressed ? colors.surface2 : colors.surface1,
           })}>
           <Text style={{ color: colors.foreground, flexShrink: 1 }}>{title}</Text>
-          <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>{silent ? "Observe turn" : "Run now"}</Text>
+          <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>{label}</Text>
         </Pressable>;
       })}
     </>}

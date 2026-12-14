@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { workflowSchema } from "./workflow.ts";
+import { decisionFields, fieldValues, workflowSchema } from "./workflow.ts";
 
 export const runOptionsSchema = z.object({
   workflowId: z.string().min(1).max(100),
@@ -8,9 +8,19 @@ export const runOptionsSchema = z.object({
   silent: z.boolean().default(false),
   objective: z.string().trim().max(12000).default(""),
   includeToolOutput: z.boolean().default(false),
+  inputs: fieldValues.default({}),
 });
 
-export const runStatusSchema = z.enum(["waiting", "judging", "completed", "exhausted", "paused", "stopped", "error"]);
+export const runStatusSchema = z.enum(["waiting", "judging", "awaiting-input", "completed", "exhausted", "paused", "stopped", "error"]);
+export const checkpointChoice = z.enum(["approved", "declined"]);
+export const checkpointReplySchema = z.object({
+  agentId: z.string().min(1).max(128),
+  runId: z.string().min(1).max(128),
+  checkpointId: z.string().uuid(),
+  choice: checkpointChoice,
+  response: z.string().trim().max(4000).default(""),
+});
+const decisionSnapshot = z.object({ ...decisionFields, prompt: z.string().max(50000) });
 export const runEventSchema = z.object({
   id: z.string().optional(),
   time: z.string(),
@@ -20,6 +30,9 @@ export const runEventSchema = z.object({
   messageId: z.string().optional(),
   nextStepId: z.string().optional(),
   outcome: z.object({ id: z.string(), label: z.string(), confidence: z.number().optional() }).optional(),
+  prompt: z.string().optional(),
+  judgment: z.object({ decision: decisionSnapshot, evidence: z.string() }).optional(),
+  checkpoint: z.object({ choice: checkpointChoice, response: z.string() }).optional(),
 });
 export const runSummarySchema = z.object({
   id: z.string(),
@@ -30,6 +43,7 @@ export const runSummarySchema = z.object({
   status: runStatusSchema,
   retries: z.record(z.string(), z.number().int().nonnegative()),
   events: z.array(runEventSchema),
+  checkpoint: z.object({ id: z.string().uuid(), message: z.string() }).nullable().optional(),
 });
 
 export const storedRunSchema = runSummarySchema.extend({
@@ -42,6 +56,8 @@ export const storedRunSchema = runSummarySchema.extend({
   nextStep: z.string().nullable(),
   transitions: z.number().int().nonnegative(),
   lastJudgedTurn: z.string().nullable(),
+  inputs: fieldValues.default({}),
+  results: z.record(z.string(), fieldValues).default({}),
 });
 
 export const historyRunSchema = runSummarySchema.pick({ id: true, workflowId: true, agentId: true, status: true }).extend({
@@ -59,4 +75,4 @@ export type RunOptions = z.output<typeof runOptionsSchema>;
 export type RunSummary = z.output<typeof runSummarySchema>;
 export type StoredRun = z.output<typeof storedRunSchema>;
 export type RunEvent = z.output<typeof runEventSchema>;
-export const isRunning = (status: RunSummary["status"]) => status === "waiting" || status === "judging";
+export const isRunning = (status: RunSummary["status"]) => status === "waiting" || status === "judging" || status === "awaiting-input";

@@ -109,10 +109,21 @@ test("Paseo verifies credentials, runs in the open session, and keeps both run l
   await frame.getByText("Saved", { exact: true }).waitFor();
   const session = new URL(`/h/${serverId}/workspace/${workspace.workspaceId}`, `http://${host}`);
   session.searchParams.set("open", `agent:${agent.agentId}`);
+  await page.setViewportSize({ width: 430, height: 900 });
+  await page.emulateMedia({ colorScheme: "dark" });
   await page.goto(session.href);
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await page.getByRole("heading", { name: "Run in this session", exact: true }).waitFor();
-  await page.getByRole("button", { name: "Run Synthetic retry integration in this session", exact: true }).click();
+  await page.getByRole("button", { name: "Choose Synthetic retry integration", exact: true }).click();
+  await page.getByRole("button", { name: "Start at Check progress · Wait for turn", exact: true }).click();
+  await page.getByText("Observing the agent without sending instructions.", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Stop workflow", exact: true }).click();
+  await page.getByText("Stopped by request.", { exact: true }).waitFor();
+  await page.setViewportSize({ width: 1500, height: 950 });
+  await page.goto(session.href);
+  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
+  await page.getByRole("button", { name: "Choose Synthetic retry integration", exact: true }).click();
+  await page.getByRole("button", { name: "Start at Start · Run now", exact: true }).click();
   await page.getByRole("button", { name: "Stop workflow", exact: true }).waitFor();
   await page.close();
 

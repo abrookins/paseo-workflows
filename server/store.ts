@@ -24,6 +24,19 @@ export class Store {
     return first;
   }
 
+  definition(id: string) {
+    const workflow = this.definitions(() => []).find((entry) => entry.id === id);
+    if (!workflow) throw new Error("No saved workflow has that ID.");
+    return { workflow, revision: digest(JSON.stringify(workflow)) };
+  }
+
+  updateDefinition(workflow: Workflow, revision: string) {
+    const previous = this.definition(workflow.id);
+    if (previous.revision !== revision) throw new Error("This workflow changed. Read its current revision before saving.");
+    this.saveDefinition(workflow, previous.workflow);
+    return this.definition(workflow.id);
+  }
+
   saveDefinition(workflow: Workflow, previous: Workflow | null) {
     const workflows = this.definitions(() => []);
     const current = workflows.find(({ id }) => id === workflow.id) ?? null;
@@ -82,7 +95,7 @@ export class Store {
     for (const file of readdirSync(this.directory)) {
       if (!/^run-[a-f0-9]{64}\.json$/.test(file)) continue;
       const stored = storedRunSchema.parse(read(join(this.directory, file)));
-      if (isRunning(stored.status)) {
+      if (isRunning(stored.status) && stored.status !== "awaiting-input") {
         // The daemon may have sent a prompt or accepted a turn while the plugin was offline.
         stored.status = "paused";
         stored.events.push({

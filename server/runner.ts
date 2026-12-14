@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { isRunning, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
-import { defaultRetryMessage, retryLimit, routes, type Workflow } from "../shared/workflow.ts";
+import { isRunning, type checkpointReplySchema, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
+import { preflight, renderText } from "../shared/authoring.ts";
+import { defaultRetryMessage, fieldValues, retryLimit, waitsForTurnOnEntry, type Workflow } from "../shared/workflow.ts";
 import { belongsToPrompt, evidence, initialObjective, scrub, type Turn } from "./evidence.ts";
 import type { Judge } from "./openai.ts";
 import type { Store } from "./store.ts";
+import type { z } from "zod";
 
 export interface AgentPort {
   snapshot(): Promise<{ turnId: string | null; blocked: boolean; title?: string }>;
@@ -12,14 +14,15 @@ export interface AgentPort {
 }
 
 type EventDetails = Omit<RunEvent, "id" | "time" | "text">;
+type RunStore = Pick<Store, "get" | "put" | "archive">;
 
 export class Runner {
   private readonly shutdown = new AbortController();
   private readonly underway = new Map<string, AbortController>();
-  private readonly store: Store;
+  private readonly store: RunStore;
   private readonly judge: Judge;
 
-  constructor(store: Store, judge: Judge) {
+  constructor(store: RunStore, judge: Judge) {
     this.store = store;
     this.judge = judge;
   }
@@ -41,9 +44,16 @@ export class Runner {
   async start(workflow: Workflow, options: RunOptions, agent: AgentPort) {
     const stepId = options.stepId ?? workflow.steps.find(({ kind }) => kind === "start")?.id;
     if (!stepId) throw new Error("Choose a step to start from.");
-    validate(workflow, stepId);
+    const invalid = preflight(workflow, stepId).find(({ severity }) => severity === "error");
+    if (invalid) throw new Error(invalid.message);
+    const inputs = Object.fromEntries((workflow.inputs ?? []).map(({ name, label, required }) => {
+      const value = Object.hasOwn(options.inputs, name) ? options.inputs[name] : "";
+      if (required && !value.trim()) throw new Error(`Enter ${label} before running the workflow.`);
+      return [name, value];
+    }));
     const snapshot = await agent.snapshot();
-    if (snapshot.blocked || (snapshot.turnId && !options.silent)) {
+    const entry = workflow.steps.find(({ id }) => id === stepId);
+    if (snapshot.blocked || (snapshot.turnId && !options.silent && !waitsForTurnOnEntry(workflow, entry))) {
       throw new Error("The agent is busy or needs attention. Use silent start for an active turn.");
     }
     const previous = this.get(options.agentId);
@@ -52,7 +62,7 @@ export class Runner {
       id: randomUUID(), workflowId: workflow.id, title: workflow.title, agentId: options.agentId, agentTitle: snapshot.title,
       stepId, status: "judging", retries: {}, events: [], workflow,
       objective: scrub(options.objective), includeToolOutput: options.includeToolOutput,
-      turnId: null, messageId: null, nextStep: null, transitions: 0, lastJudgedTurn: null,
+      turnId: null, messageId: null, nextStep: null, transitions: 0, lastJudgedTurn: null, inputs, results: {},
     };
     if (previous) this.store.archive(previous);
     this.save(run, "Started workflow.", { turnId: snapshot.turnId ?? undefined });
@@ -60,10 +70,36 @@ export class Runner {
     return this.get(run.agentId) ?? run;
   }
 
+  async answerCheckpoint(reply: z.output<typeof checkpointReplySchema>, agent: AgentPort) {
+    const { agentId, runId, checkpointId, choice, response } = reply;
+    const pending = () => {
+      const run = this.get(agentId);
+      if (run?.id !== runId || run.status !== "awaiting-input" || run.checkpoint?.id !== checkpointId) {
+        throw new Error("This checkpoint is no longer waiting for an answer.");
+      }
+      return run;
+    };
+    pending();
+    const snapshot = await agent.snapshot();
+    if (snapshot.blocked || snapshot.turnId) throw new Error("Wait for the agent to become idle before answering.");
+    if (this.shutdown.signal.aborted) throw new Error("The workflow runner is shutting down.");
+    const run = pending();
+    const step = run.workflow.steps.find(({ id }) => id === run.stepId);
+    if (step?.kind !== "checkpoint") throw new Error("The checkpoint step is unavailable.");
+    run.checkpoint = null;
+    run.results[step.id] = { choice, response };
+    run.status = "judging";
+    this.save(run, choice === "approved" ? "User approved the checkpoint." : "User declined the checkpoint.", {
+      checkpoint: { choice, response: scrub(response) }, nextStepId: step[choice] ?? undefined,
+    });
+    await this.advance(run, step[choice], agent);
+    return this.get(agentId) ?? run;
+  }
+
   turnStarted(agentId: string, turnId: string | null) {
     if (!turnId || this.shutdown.signal.aborted) return;
     const run = this.get(agentId);
-    if (!run || !isRunning(run.status) || turnId === run.lastJudgedTurn) return;
+    if (!run || (run.status !== "waiting" && run.status !== "judging") || turnId === run.lastJudgedTurn) return;
     if (run.status === "judging" || (run.turnId && run.turnId !== turnId)) {
       this.finish(run, "paused", "A newer agent turn started. Workflow paused.", { turnId });
     } else if (!run.messageId && !run.turnId) {
@@ -94,6 +130,19 @@ export class Runner {
         return;
       }
       if (!run.objective) run.objective = initialObjective(turn);
+      const step = run.workflow.steps.find(({ id }) => id === run.stepId);
+      if (step?.kind === "agent" && step.outputs?.length) {
+        const answer = turn.items.findLast((item) => item.type === "assistant_message");
+        const block = answer?.type === "assistant_message" && answer.text.match(/```json\s*([\s\S]*?)\s*```\s*$/i)?.[1];
+        let values: unknown;
+        try { if (block && block.length <= 50000) values = JSON.parse(block); } catch { /* Report the missing format below. */ }
+        const result = fieldValues.safeParse(values);
+        if (!result.success || step.outputs.some((name) => !Object.hasOwn(result.data, name))) {
+          this.finish(run, "paused", `"${step.title}" did not return the declared JSON results.`, { turnId });
+          return;
+        }
+        run.results[step.id] = Object.fromEntries(step.outputs.map((key) => [key, result.data[key]]));
+      }
       this.save(run, "Agent turn completed.", { turnId, nextStepId: run.nextStep ?? undefined });
       run.turnId = null;
       run.messageId = null;
@@ -103,9 +152,11 @@ export class Runner {
     }
   }
 
-  agentUnavailable(agentId: string) {
+  agentUnavailable(agentId: string, archived = false) {
     const run = this.get(agentId);
-    if (run && isRunning(run.status)) this.finish(run, "paused", "The agent closed or was archived.");
+    if (run && isRunning(run.status) && (archived || run.status !== "awaiting-input")) {
+      this.finish(run, "paused", "The agent closed or was archived.");
+    }
   }
 
   private async advance(run: StoredRun, target: string | null, agent: AgentPort, turn?: Turn, silent = false, observed?: string | null) {
@@ -133,14 +184,20 @@ export class Runner {
           case "end":
             this.finish(run, "completed", "Workflow complete.");
             return;
+          case "checkpoint":
+            run.checkpoint = { id: randomUUID(), message: renderText(step.message, run.inputs, run.results) };
+            run.status = "awaiting-input";
+            this.save(run, "Waiting for your decision.");
+            return;
           case "agent": {
-            const observe = silent || step.mode === "observe" || !step.input.trim();
-            if (!run.objective && !observe) run.objective = scrub(step.input);
+            const observe = silent || waitsForTurnOnEntry(run.workflow, step);
             if (observe) {
               const snapshot = observed === undefined ? await agent.snapshot() : { turnId: observed };
               if (this.current(run)) this.wait(run, step.next, snapshot.turnId, null);
             } else {
-              await this.send(run, agent, step.next, step.input, turn);
+              const input = renderText(step.input, run.inputs, run.results);
+              if (!run.objective) run.objective = scrub(input);
+              await this.send(run, agent, step.next, withOutputs(input, step.outputs), turn);
             }
             return;
           }
@@ -151,14 +208,17 @@ export class Runner {
               return;
             }
             this.save(run, `Judging ${step.title || "the turn"} with Luna.`, { turnId: turn.id });
-            const result = await this.judge.decide(step, evidence(run.objective, turn, run.includeToolOutput), signal);
+            const decision = { prompt: scrub(renderText(step.prompt, run.inputs, run.results)).slice(0, 50000), outcomes: step.outcomes };
+            const usedEvidence = evidence(run.objective, turn, run.includeToolOutput);
+            const result = await this.judge.decide(decision, usedEvidence, signal);
             if (!await this.stillOwnsTurn(run, agent, turn)) return;
             const outcome = step.outcomes.find(({ id }) => id === result.outcomeId);
             if (!outcome) throw new Error("Luna returned an unknown outcome.");
-            review = `${step.prompt}\nSelected outcome: ${outcome.label}${outcome.description ? ` — ${outcome.description}` : ""}`;
+            review = `${decision.prompt}\nSelected outcome: ${outcome.label}${outcome.description ? ` — ${outcome.description}` : ""}`;
             this.save(run, `${step.title || "Decision"} → ${outcome.label}${result.confidence === undefined ? "" : ` (${Math.round(result.confidence * 100)}%)`}`, {
               turnId: turn.id, outcome: { id: outcome.id, label: outcome.label, confidence: result.confidence },
               nextStepId: outcome.target ?? undefined,
+              judgment: { decision, evidence: usedEvidence },
             });
             target = outcome.target;
             break;
@@ -167,6 +227,11 @@ export class Runner {
             const limit = retryLimit(run.workflow, step);
             const used = Object.hasOwn(run.retries, step.id) ? run.retries[step.id] : 0;
             if (used >= limit) {
+              if (step.exhausted) {
+                this.save(run, `Reached the retry limit (${limit}). Following the exhaustion route.`, { nextStepId: step.exhausted });
+                target = step.exhausted;
+                break;
+              }
               this.finish(run, "exhausted", `Reached the retry limit for ${step.title || "Retry"} (${limit}).`);
               return;
             }
@@ -177,7 +242,7 @@ export class Runner {
               this.wait(run, afterTurn, observed ?? null, null);
               return;
             }
-            let message = step.message.trim() || defaultRetryMessage;
+            let message = renderText(step.message.trim() || defaultRetryMessage, run.inputs, run.results);
             if (step.corrections && turn) {
               try {
                 message = await this.judge.corrections(message, review, evidence(run.objective, turn, run.includeToolOutput), signal);
@@ -187,7 +252,7 @@ export class Runner {
             }
             if (!this.current(run)) return;
             if (destination?.kind === "agent") run.stepId = destination.id;
-            await this.send(run, agent, afterTurn, message, turn, () => {
+            await this.send(run, agent, afterTurn, withOutputs(message, destination?.kind === "agent" ? destination.outputs : undefined), turn, () => {
               run.retries[step.id] = used + 1;
               this.save(run, `Retry ${used + 1} of ${limit} for ${step.title || "this step"}.`, {
                 stepId: step.id, turnId: turn?.id, nextStepId: step.next ?? undefined,
@@ -210,7 +275,7 @@ export class Runner {
     if (!await this.stillOwnsTurn(run, agent, turn)) return;
     const messageId = randomUUID();
     recordRetry?.();
-    this.wait(run, next, null, messageId);
+    this.wait(run, next, null, messageId, scrub(text));
     try {
       await agent.send(text, messageId);
     } catch {
@@ -233,12 +298,12 @@ export class Runner {
     return true;
   }
 
-  private wait(run: StoredRun, next: string | null, turnId: string | null, messageId: string | null) {
+  private wait(run: StoredRun, next: string | null, turnId: string | null, messageId: string | null, prompt?: string) {
     run.status = "waiting";
     run.turnId = turnId;
     run.messageId = messageId;
     run.nextStep = next;
-    this.save(run, messageId ? "Sent instructions. Waiting for the agent turn." : "Observing the agent without sending instructions.");
+    this.save(run, messageId ? "Sent instructions. Waiting for the agent turn." : "Observing the agent without sending instructions.", { prompt });
   }
 
   private current(run: StoredRun) {
@@ -248,6 +313,7 @@ export class Runner {
   }
 
   private finish(run: StoredRun, status: StoredRun["status"], message: string, details?: EventDetails) {
+    run.checkpoint = null;
     run.status = status;
     this.save(run, message, details);
     this.underway.get(run.id)?.abort();
@@ -263,25 +329,7 @@ export class Runner {
   }
 }
 
-function validate(workflow: Workflow, root: string) {
-  const pending = [root];
-  const visited = new Set<string>();
-  while (pending.length) {
-    const id = pending.pop()!;
-    if (visited.has(id)) continue;
-    visited.add(id);
-    const step = workflow.steps.find((entry) => entry.id === id);
-    if (!step) throw new Error("Choose an existing step to start from.");
-    if (step.kind === "decision") {
-      const labels = step.outcomes.map(({ label }) => label.trim());
-      if (!step.prompt.trim()) throw new Error(`Add a judge prompt to "${step.title}".`);
-      if (labels.length < 2 || labels.some((label) => !label) || new Set(labels.map((label) => label.toLowerCase())).size !== labels.length) {
-        throw new Error(`"${step.title}" needs at least two distinct outcome names.`);
-      }
-    }
-    for (const route of routes(step)) {
-      if (!route.target) throw new Error(`Connect ${route.label ? `"${route.label}" in ` : ""}"${step.title}".`);
-      pending.push(route.target);
-    }
-  }
+function withOutputs(input: string, outputs?: string[]) {
+  if (!outputs?.length) return input;
+  return `${input}\n\nEnd your final reply with a fenced JSON block containing these string fields: ${outputs.join(", ")}. Keep each value under 4,000 characters.`;
 }

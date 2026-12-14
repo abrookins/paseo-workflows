@@ -98,14 +98,21 @@ test("keeps the step and turn log after another run in the same session", async 
 test("observes the already-running turn or the next turn without sending input", async (t) => {
   const f = fixture(t);
   f.activate("t1");
-  assert.equal((await f.start({ silent: true, stepId: "decision" })).turnId, "t1");
+  await assert.rejects(f.start(), /agent is busy/);
+  assert.equal((await f.start({ stepId: "decision" })).turnId, "t1");
   await f.runner.turnEnded(agentId, "old", "completed", f.agent);
+  assert.equal(f.runner.get(agentId).status, "waiting");
   assert.equal(f.messages.length, 0);
   assert.equal((await f.complete("t1", "MEASURED_RESULT")).status, "completed");
   assert.equal((await f.start({ silent: true })).turnId, null);
   f.runner.turnStarted(agentId, "t2");
   assert.equal(f.runner.get(agentId).turnId, "t2");
   assert.equal((await f.complete("t2", "MEASURED_RESULT")).status, "completed");
+  assert.equal(f.messages.length, 0);
+  f.workflow.steps.find(({ kind }) => kind === "agent").mode = "observe";
+  f.activate("t3");
+  assert.equal((await f.start()).turnId, "t3");
+  assert.equal((await f.complete("t3", "MEASURED_RESULT")).status, "completed");
   assert.equal(f.messages.length, 0);
 });
 
@@ -188,9 +195,48 @@ test("restores interrupted runs without resending and rejects stale saves", asyn
   assert.equal(restored.historyLog(f.workflow.id, agentId, first.id).events[0].text, "Started workflow.");
   assert.equal(f.messages.length, 1);
   const [base] = restored.definitions(() => [f.workflow]);
+  const { revision } = restored.definition(base.id);
   restored.saveDefinition({ ...base, title: "Renamed" }, base);
   assert.throws(() => restored.saveDefinition({ ...base, title: "Stale" }, base), /changed in another editor/);
-  assert.equal(restored.definitions(() => [])[0].title, "Renamed");
+  assert.throws(() => restored.updateDefinition({ ...base, title: "Stale tool edit" }, revision), /changed/);
+  const current = restored.definition(base.id);
+  assert.notEqual(current.revision, revision);
+  assert.equal(restored.updateDefinition({ ...current.workflow, title: "Updated by tool" }, current.revision).workflow.title, "Updated by tool");
+});
+
+test("persists a checkpoint across restart and sends the approved branch once", async (t) => {
+  const f = fixture(t);
+  f.workflow.inputs = [{ name: "pr", label: "Pull request", required: true }];
+  const prepare = f.workflow.steps.find(({ id }) => id === "agent");
+  Object.assign(prepare, { input: "Prepare {{input.pr}}.", outputs: ["sha"] });
+  const decision = f.workflow.steps.find(({ id }) => id === "decision");
+  decision.outcomes[0].target = "approve";
+  f.workflow.steps.push(
+    { id: "approve", kind: "checkpoint", title: "Approve", position: { x: 900, y: 0 },
+      message: "Publish {{input.pr}} at {{step.agent.sha}}?", approved: "publish", declined: "end" },
+    { id: "publish", kind: "agent", title: "Publish", position: { x: 1200, y: 0 },
+      input: "Publish {{step.agent.sha}}. User note {{step.approve.response}}.", mode: "send", next: "end" },
+  );
+  await assert.rejects(f.start(), /Enter Pull request/);
+  const started = await f.start({ inputs: { pr: "#123" } });
+  assert.match(f.messages[0].text, /Prepare #123.*sha/s);
+  const parked = await f.complete("prepared", 'MEASURED_RESULT\n```json\n{"sha":"abc123"}\n```');
+  assert.equal(parked.status, "awaiting-input");
+  assert.equal(parked.checkpoint.message, "Publish #123 at abc123?");
+  assert.equal(parked.events.find(({ judgment }) => judgment).judgment.evidence.includes("MEASURED_RESULT"), true);
+  f.runner.close();
+  const restored = new Store(f.directory);
+  assert.equal(restored.restore().length, 0);
+  const runner = new Runner(restored, f.judge);
+  t.after(() => runner.close());
+  const answer = { agentId, runId: started.id, checkpointId: parked.checkpoint.id, choice: "approved", response: "Proceed" };
+  const attempts = await Promise.allSettled([runner.answerCheckpoint(answer, f.agent), runner.answerCheckpoint(answer, f.agent)]);
+  assert.equal(attempts.filter(({ status }) => status === "fulfilled").length, 1);
+  assert.equal(f.messages.length, 2);
+  assert.equal(f.messages[1].text, "Publish abc123. User note Proceed.");
+  assert.equal(runner.get(agentId).id, started.id);
+  assert.equal(runner.get(agentId).events.find(({ checkpoint }) => checkpoint).checkpoint.response, "Proceed");
+  assert.equal(runner.get(agentId).events.at(-1).prompt, f.messages[1].text);
 });
 
 test("checks the key from the chosen env file and distinguishes file and authentication errors", async (t) => {

@@ -1,32 +1,57 @@
 import { z } from "zod";
 
+const position = z.object({ x: z.number(), y: z.number() });
 const node = z.object({
   id: z.string().uuid().or(z.string().regex(/^[a-z][a-z0-9-]{0,63}$/)),
   title: z.string().max(100),
-  position: z.object({ x: z.number(), y: z.number() }),
+  position,
 });
 const next = z.string().nullable();
 const retries = z.number().int().min(0).max(100);
-export const stepSchema = z.discriminatedUnion("kind", [
+export const fieldName = z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/);
+export const fieldValues = z.record(fieldName, z.string().max(4000));
+const fields = z.array(fieldName).max(12).refine((names) => new Set(names).size === names.length, "Use distinct field names.");
+export const decisionFields = {
+  prompt: z.string().max(20000),
+  outcomes: z.array(z.object({
+    id: z.string(), label: z.string().max(60), description: z.string().max(500).optional(), target: next,
+  })).min(1).max(20),
+};
+const variants = [
   node.extend({ kind: z.literal("start"), next }),
-  node.extend({ kind: z.literal("agent"), next, mode: z.enum(["send", "observe"]), input: z.string().max(20000) }),
+  node.extend({ kind: z.literal("agent"), next, mode: z.enum(["send", "observe"]), input: z.string().max(20000), outputs: fields.optional() }),
   node.extend({
     kind: z.literal("decision"),
-    prompt: z.string().max(20000),
-    outcomes: z.array(z.object({
-      id: z.string(), label: z.string().max(60), description: z.string().max(500).optional(), target: next,
-    })).min(1).max(20),
+    ...decisionFields,
   }),
   node.extend({
     kind: z.literal("retry"), next, maxRetries: retries.nullable(),
-    corrections: z.boolean(), message: z.string().max(20000),
+    corrections: z.boolean(), message: z.string().max(20000), exhausted: next.optional(),
   }),
+  node.extend({ kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next }),
   node.extend({ kind: z.literal("end") }),
-]);
-export const workflowSchema = z.object({
+] as const;
+export const stepSchema = z.discriminatedUnion("kind", variants);
+const workflowFields = {
   id: z.string().max(100),
   title: z.string().max(100),
   defaultRetries: retries,
+  inputs: z.array(z.object({ name: fieldName, label: z.string().min(1).max(100), required: z.boolean().optional() })).max(12)
+    .refine((inputs) => new Set(inputs.map(({ name }) => name)).size === inputs.length, "Use distinct input names.").optional(),
+};
+export const draftWorkflowSchema = z.object({
+  ...workflowFields,
+  steps: z.array(z.discriminatedUnion("kind", [
+    variants[0].extend({ position: position.optional() }),
+    variants[1].extend({ position: position.optional() }),
+    variants[2].extend({ position: position.optional() }),
+    variants[3].extend({ position: position.optional() }),
+    variants[4].extend({ position: position.optional() }),
+    variants[5].extend({ position: position.optional() }),
+  ])).min(2).max(100),
+});
+export const workflowSchema = z.object({
+  ...workflowFields,
   steps: z.array(stepSchema).min(2).max(100),
 }).refine(({ steps }) => {
   const ids = new Set(steps.map(({ id }) => id));
@@ -44,6 +69,11 @@ export type Workflow = z.infer<typeof workflowSchema>;
 export type Step = z.infer<typeof stepSchema>;
 export type StepKind = Step["kind"];
 export type StepPosition = Step["position"];
+
+export function waitsForTurnOnEntry(workflow: Workflow, step?: Step) {
+  const entry = step?.kind === "start" ? workflow.steps.find(({ id }) => id === step.next) : step;
+  return entry?.kind === "decision" || (entry?.kind === "agent" && (entry.mode === "observe" || !entry.input.trim()));
+}
 
 interface StepType<K extends StepKind> {
   label: string;
@@ -65,11 +95,12 @@ export const stepTypes: { [K in StepKind]: StepType<K> } = {
     label: "Retry", symbol: "↻",
     create: (base) => ({ ...base, kind: "retry", next: null, maxRetries: null, corrections: false, message: "" }),
   },
+  checkpoint: { label: "Checkpoint", symbol: "◇", create: (base) => ({ ...base, kind: "checkpoint", message: "", approved: null, declined: null }) },
   end: { label: "End", symbol: "■", create: (base) => ({ ...base, kind: "end" }) },
 };
 
 export const defaultRetryMessage = "Continue from your last turn. Address the remaining work and show the evidence before stopping.";
-export const editableKinds = ["agent", "decision", "retry"] as const;
+export const editableKinds = ["agent", "decision", "retry", "checkpoint"] as const;
 
 export function createWorkflow(id: string, title: string): Workflow {
   return {
@@ -108,6 +139,14 @@ export function exampleWorkflow(): Workflow {
 
 export function routes(step: Step) {
   if (step.kind === "decision") return step.outcomes;
+  if (step.kind === "checkpoint") return [
+    { id: "approved", label: "Approve", target: step.approved },
+    { id: "declined", label: "Decline", target: step.declined },
+  ];
+  if (step.kind === "retry" && step.exhausted) return [
+    { id: "next", label: "Retry", target: step.next },
+    { id: "exhausted", label: "Retries exhausted", target: step.exhausted },
+  ];
   return "next" in step ? [{ id: "next", label: step.kind === "retry" ? "Retry" : "", target: step.next }] : [];
 }
 
@@ -115,6 +154,8 @@ export function setRoute(step: Step, route: string, target: string | null): Step
   if (step.kind === "decision") {
     return { ...step, outcomes: step.outcomes.map((outcome) => outcome.id === route ? { ...outcome, target } : outcome) };
   }
+  if (step.kind === "checkpoint" && (route === "approved" || route === "declined")) return { ...step, [route]: target };
+  if (step.kind === "retry" && route === "exhausted") return { ...step, exhausted: target };
   return "next" in step && route === "next" ? { ...step, next: target } : step;
 }
 

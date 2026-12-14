@@ -18,6 +18,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({ data: { step, retryCou
     agent: step.kind === "agent" && step.mode === "observe" ? "Observe the active turn" : "Send instructions",
     decision: "Luna · judge a turn",
     retry: step.kind === "retry" && step.corrections ? "Generate corrections" : "Send retry instructions",
+    checkpoint: "Wait for your decision",
     end: "Workflow complete",
   };
   return (

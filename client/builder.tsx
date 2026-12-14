@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { z } from "zod";
-import { getRun, getRunLog, listRunHistory, listWorkflows, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
+import { answerCheckpoint, getRun, getRunLog, listRunHistory, listWorkflows, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
 import { runOptionsSchema } from "../shared/run";
 import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
 import { editorHtml } from "./editor.generated";
@@ -17,8 +17,10 @@ const incoming = z.discriminatedUnion("type", [
   z.object({ type: z.literal("run.get"), agentId: z.string().max(128) }),
   z.object({ type: z.literal("run.start"), options: runOptionsSchema }),
   z.object({ type: z.literal("run.stop"), agentId: z.string().max(128), id: z.string().max(128) }),
+  answerCheckpoint.input.extend({ type: z.literal("run.checkpoint") }),
   listRunHistory.input.omit({ workflowId: true }).extend({ type: z.literal("history.list") }),
   getRunLog.input.omit({ workflowId: true }).extend({ type: z.literal("history.log") }),
+  reviewDecision.input.omit({ workflowId: true }).extend({ type: z.literal("history.review"), requestId: z.string().uuid() }),
 ]);
 
 export function useWorkflows(hostId: string) {
@@ -53,8 +55,10 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent }:
   const run = useRpc(startWorkflow);
   const lookup = useRpc(getRun);
   const stop = useRpc(stopRun);
+  const answer = useRpc(answerCheckpoint);
   const listHistory = useRpc(listRunHistory);
   const readLog = useRpc(getRunLog);
+  const review = useRpc(reviewDecision);
   const [error, setError] = useState("");
   const [initial] = useState(() => {
     const existing = workflowId ? definitions.find(({ id }) => id === workflowId) : definitions[0];
@@ -90,6 +94,18 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent }:
           }
           return;
         }
+        if (data.type === "history.review") {
+          const reply = { type: "history.reviewed", requestId: data.requestId };
+          try {
+            if (!baseline.current) throw new Error("Save this workflow to review a decision.");
+            const { agentId, runId, eventId, prompt } = data;
+            const result = await review({ workflowId: baseline.current.id, agentId, runId, eventId, prompt });
+            frame.current?.postMessage({ ...reply, result });
+          } catch (failure) {
+            frame.current?.postMessage({ ...reply, error: errorText(failure) });
+          }
+          return;
+        }
         if (data.type === "history.list" || data.type === "history.log") {
           const reply = data.type === "history.list" ? { type: "history.page", cursor: data.cursor }
             : { type: "history.detail", runId: data.runId };
@@ -117,8 +133,10 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent }:
             frame.current?.postMessage({ type: "run.result", agentId: data.options.agentId, run: await run(data.options), action: true });
             return;
           }
-          const result = data.type === "run.get" ? await lookup({ agentId: data.agentId }) : await stop({ agentId: data.agentId, id: data.id });
-          frame.current?.postMessage({ type: "run.result", agentId: data.agentId, run: result, action: data.type === "run.stop" });
+          const result = data.type === "run.get" ? await lookup({ agentId: data.agentId })
+            : data.type === "run.checkpoint" ? await answer(answerCheckpoint.input.parse(data))
+              : await stop({ agentId: data.agentId, id: data.id });
+          frame.current?.postMessage({ type: "run.result", agentId: data.agentId, run: result, action: data.type !== "run.get" });
         } catch (failure) {
           frame.current?.postMessage({ type: "run.error", error: errorText(failure), action: data.type !== "run.get" });
         }

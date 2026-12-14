@@ -4,6 +4,7 @@ import "@xyflow/react/dist/style.css";
 import "./style.css";
 import { createWorkflow, editableKinds, exampleWorkflow, removeStep, setRoute, stepTypes, workflowSchema, type Step, type Workflow } from "../shared/workflow";
 import { Graph } from "./graph";
+import { arrangeWorkflow } from "../shared/authoring";
 import { HistoryPanel } from "./history-panel";
 import { Inspector } from "./inspector";
 import { Preview } from "./preview";
@@ -22,6 +23,7 @@ function App() {
   const [ready, setReady] = useState(!embedded);
   const [savedDefinition, setSavedDefinition] = useState(!embedded);
   const [preferredAgent, setPreferredAgent] = useState<string>();
+  const [arrangement, setArrangement] = useState(0);
 
   useEffect(() => {
     if (!embedded) return;
@@ -160,10 +162,16 @@ function App() {
                 add(kind);
               }}><span className={`step-icon ${kind}`} aria-hidden>{stepTypes[kind].symbol}</span>{stepTypes[kind].label}</button>)}</div>
             </details>
+            <button className="button" type="button" disabled={!ready} onClick={() => {
+              const parsed = workflowSchema.safeParse(workflow);
+              if (!parsed.success) { setNotice("Fix the workflow fields before arranging it."); return; }
+              change(() => arrangeWorkflow(parsed.data));
+              setArrangement((value) => value + 1);
+            }}>Arrange</button>
             <button className="button" type="button" onClick={() => setMode(mode === "settings" ? "closed" : "settings")}>Workflow settings</button>
           </div>
         </div>
-        {ready && <Graph key={workflow.id} workflow={workflow} selected={mode === "step" ? selected : null}
+        {ready && <Graph key={`${workflow.id}/${arrangement}`} workflow={workflow} selected={mode === "step" ? selected : null}
           select={select} edit={change} connect={connect} />}
         {!ready && <div className="loading" role="status">Loading workflow…</div>}
         <footer className="canvas-status">{workflow.steps.length} steps <span /> Default: {workflow.defaultRetries} retries</footer>
@@ -179,6 +187,7 @@ function App() {
             add={add} newId={newId} remove={(id) => { change((current) => removeStep(current, id)); setSelected(null); setMode("settings"); }}
             defaults={(count) => change((current) => ({ ...current, defaultRetries: count }))}
             rename={(title) => change((current) => ({ ...current, title }))}
+            setInputs={(inputs) => change((current) => ({ ...current, inputs }))}
             close={() => setMode("closed")} />}
       </aside>}
     </div>}
