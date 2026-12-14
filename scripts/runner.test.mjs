@@ -174,8 +174,10 @@ test("ignores an unrelated message and pauses on cancellation", async (t) => {
   await f.runner.turnEnded(agentId, "t1", "completed", f.agent);
   assert.equal(f.runner.get(agentId).status, "paused");
   await f.start();
+  f.record("t2", "Partial response.");
   await f.runner.turnEnded(agentId, "t2", "canceled", f.agent);
   assert.equal(f.runner.get(agentId).status, "paused");
+  assert.equal(f.runner.get(agentId).events.at(-1).answer, "Partial response.");
   assert.equal(f.messages.length, 2);
 });
 
@@ -204,11 +206,14 @@ test("restores interrupted runs without resending and rejects stale saves", asyn
   assert.equal(restored.updateDefinition({ ...current.workflow, title: "Updated by tool" }, current.revision).workflow.title, "Updated by tool");
 });
 
-test("persists a checkpoint across restart and sends the approved branch once", async (t) => {
+test("archives checkpoint history with the captured inputs and outputs", async (t) => {
   const f = fixture(t);
-  f.workflow.inputs = [{ name: "pr", label: "Pull request", required: true }];
+  f.workflow.inputs = [
+    { name: "pr", label: "Pull request", required: true },
+    { name: "api_token", label: "API token" },
+  ];
   const prepare = f.workflow.steps.find(({ id }) => id === "agent");
-  Object.assign(prepare, { input: "Prepare {{input.pr}}.", outputs: ["sha"] });
+  Object.assign(prepare, { input: "Prepare {{input.pr}} using {{input.api_token}}.", outputs: ["sha"] });
   const decision = f.workflow.steps.find(({ id }) => id === "decision");
   decision.outcomes[0].target = "approve";
   f.workflow.steps.push(
@@ -218,8 +223,8 @@ test("persists a checkpoint across restart and sends the approved branch once", 
       input: "Publish {{step.agent.sha}}. User note {{step.approve.response}}.", mode: "send", next: "end" },
   );
   await assert.rejects(f.start(), /Enter Pull request/);
-  const started = await f.start({ inputs: { pr: "#123" } });
-  assert.match(f.messages[0].text, /Prepare #123.*sha/s);
+  const started = await f.start({ inputs: { pr: "#123", api_token: "private-fixture-value" } });
+  assert.match(f.messages[0].text, /Prepare #123 using private-fixture-value/);
   const parked = await f.complete("prepared", 'MEASURED_RESULT\n```json\n{"sha":"abc123"}\n```');
   assert.equal(parked.status, "awaiting-input");
   assert.equal(parked.checkpoint.message, "Publish #123 at abc123?");
@@ -237,6 +242,23 @@ test("persists a checkpoint across restart and sends the approved branch once", 
   assert.equal(runner.get(agentId).id, started.id);
   assert.equal(runner.get(agentId).events.find(({ checkpoint }) => checkpoint).checkpoint.response, "Proceed");
   assert.equal(runner.get(agentId).events.at(-1).prompt, f.messages[1].text);
+  assert.deepEqual(runner.get(agentId).events.at(-1).bindings, { "step.agent.sha": "abc123", "step.approve.response": "Proceed" });
+  f.record("published", "Finished.");
+  await runner.turnEnded(agentId, "published", "completed", f.agent);
+  await runner.start(f.workflow, runOptionsSchema.parse({ workflowId: f.workflow.id, agentId,
+    stepId: "end", inputs: { pr: "#456" } }), f.agent);
+  const log = restored.historyLog(f.workflow.id, agentId, started.id);
+  assert.deepEqual(log.inputs, { pr: "#123", api_token: "[redacted]" });
+  assert.deepEqual(log.results.agent, { sha: "abc123" });
+  assert.equal(log.workflow.steps.find(({ id }) => id === "approve").approved, "publish");
+  const request = log.events.find(({ bindings }) => bindings?.["input.pr"] === "#123");
+  assert.match(request.prompt, /using \[redacted\]/);
+  assert.equal(request.bindings["input.api_token"], "[redacted]");
+  const finish = log.events.find(({ turnId, outputs }) => turnId === "prepared" && outputs);
+  assert.deepEqual(finish.outputs, { sha: "abc123" });
+  assert.equal(finish.messageId, request.messageId);
+  assert.match(finish.answer, /MEASURED_RESULT/);
+  assert.doesNotMatch(JSON.stringify(log), /private-fixture-value/);
 });
 
 test("checks the key from the chosen env file and distinguishes file and authentication errors", async (t) => {

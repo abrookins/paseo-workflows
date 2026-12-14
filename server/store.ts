@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { historyLogSchema, historyRunSchema, isRunning, storedRunSchema, type StoredRun } from "../shared/run.ts";
 import { workflowSchema, type Workflow } from "../shared/workflow.ts";
+import { historyRedactor, historyValues } from "./evidence.ts";
 
 const definitionsSchema = z.array(workflowSchema).max(100);
 
@@ -129,7 +130,24 @@ function describeRun(run: StoredRun): z.output<typeof historyRunSchema> {
 }
 
 function describeLog(run: StoredRun) {
-  return { ...describeRun(run), events: run.events, steps: run.workflow.steps.map(({ id, title }) => ({ id, title })) };
+  const redact = historyRedactor([run.inputs, ...Object.values(run.results)]);
+  const workflow = {
+    ...run.workflow,
+    steps: run.workflow.steps.map((step) => {
+      if (step.kind === "agent") return { ...step, input: redact(step.input).slice(0, 20000) };
+      if (step.kind === "decision") return { ...step, prompt: redact(step.prompt).slice(0, 20000) };
+      if (step.kind === "retry" || step.kind === "checkpoint") {
+        return { ...step, message: redact(step.message).slice(0, step.kind === "retry" ? 20000 : 4000) };
+      }
+      return step;
+    }),
+  };
+  return {
+    ...describeRun(run), workflow, events: run.events, steps: workflow.steps.map(({ id, title }) => ({ id, title })),
+    inputs: historyValues(run.inputs, redact),
+    results: Object.fromEntries(Object.entries(run.results).map(([id, values]) => [id, historyValues(values, redact)])),
+    objective: redact(run.objective),
+  };
 }
 
 function digest(id: string) {

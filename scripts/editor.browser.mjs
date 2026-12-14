@@ -1,7 +1,76 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { chromium } from "playwright";
 import { createWorkflow, stepTypes } from "../shared/workflow.ts";
+
+test("scrubs the recorded graph and inspects matching turn inputs and outputs", { timeout: 18000 }, async (t) => {
+  const workflow = createWorkflow("timeline", "Timeline");
+  workflow.inputs = [{ name: "pr", label: "Pull request" }];
+  const time = "2026-12-14T12:00:00Z";
+  const run = { id: "new-run", workflowId: workflow.id, agentId: "reviewer", agentTitle: "Review run", status: "completed",
+    startedAt: time, updatedAt: time };
+  const legacy = { ...run, id: "old-run", agentTitle: "Older run" };
+  const events = [
+    { time, stepId: "start", text: "Started workflow." },
+    { time, stepId: "agent", messageId: "message", text: "Sent instructions.", prompt: "Review #2923.",
+      bindings: { "input.pr": "#2923" } },
+    { time, stepId: "agent", messageId: "message", turnId: "turn", text: "Agent turn completed.",
+      outputs: { head: "abc123" }, answer: "I reviewed abc123.", nextStepId: "decision" },
+    { time, stepId: "end", text: "Workflow complete." },
+  ];
+  const steps = workflow.steps.map(({ id, title }) => ({ id, title }));
+  const log = { ...run, workflow, inputs: { pr: "#2923" }, events, steps, results: { agent: { head: "abc123" } } };
+  const oldLog = { ...legacy, events: [events[0]], steps };
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1400, height: 940 } });
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:900px"></iframe>
+    <script>
+      window.addEventListener("message", ({ data, source }) => {
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} });
+        if (data.type === "history.list") reply({ type: "history.page", result: { runs: ${JSON.stringify([run, legacy])}, nextCursor: null } });
+        if (data.type === "history.log") reply({ type: "history.detail", runId: data.runId,
+          result: data.runId === "new-run" ? ${JSON.stringify(log)} : ${JSON.stringify(oldLog)} });
+      });
+    </script>
+  ` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  await frame.getByRole("button", { name: "History", exact: true }).click();
+  const slider = frame.getByRole("slider", { name: "Timeline position" });
+  const inspect = frame.getByRole("region", { name: "Selected event" });
+  await frame.getByRole("region", { name: "Workflow inputs" }).getByText("#2923", { exact: true }).waitFor();
+  await slider.press("Home");
+  await inspect.getByRole("heading", { name: "Started workflow." }).waitFor();
+  await frame.getByRole("button", { name: "Next event" }).click();
+  await frame.getByTestId("rf__node-agent").locator(".step-card.selected").waitFor();
+  await inspect.getByRole("heading", { name: "Template values" }).waitFor();
+  await inspect.getByText("abc123", { exact: true }).waitFor();
+  await inspect.getByText("Resolved prompt", { exact: true }).click();
+  await inspect.getByText("Review #2923.", { exact: true }).waitFor();
+  await inspect.getByText("Agent response", { exact: true }).click();
+  await inspect.getByText("I reviewed abc123.", { exact: true }).waitFor();
+  await page.setViewportSize({ width: 440, height: 940 });
+  const position = await frame.getByRole("region", { name: "Recorded workflow graph" }).evaluate(async (canvas) => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const graph = canvas.getBoundingClientRect();
+    const node = canvas.querySelector(".step-card.selected").getBoundingClientRect();
+    return { graphCenter: graph.left + graph.width / 2, nodeCenter: node.left + node.width / 2, nodeWidth: node.width };
+  });
+  assert(Math.abs(position.graphCenter - position.nodeCenter) < 10);
+  assert(position.nodeWidth > 120);
+  await slider.press("End");
+  await inspect.getByRole("heading", { name: "Workflow complete." }).waitFor();
+  await frame.getByRole("button", { name: /Older run/ }).click();
+  await frame.getByText("This run has no saved input values.", { exact: true }).waitFor();
+  assert.equal(await frame.getByRole("region", { name: "Recorded workflow graph" }).count(), 0);
+});
 
 test("keeps shortcut branches and retry returns clear of cards", { timeout: 25000 }, async (t) => {
   const workflow = createWorkflow("branch-layout", "Branch layout");

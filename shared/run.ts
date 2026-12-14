@@ -31,6 +31,9 @@ export const runEventSchema = z.object({
   nextStepId: z.string().optional(),
   outcome: z.object({ id: z.string(), label: z.string(), confidence: z.number().optional() }).optional(),
   prompt: z.string().optional(),
+  bindings: z.record(z.string(), z.string()).optional(),
+  outputs: fieldValues.optional(),
+  answer: z.string().optional(),
   judgment: z.object({ decision: decisionSnapshot, evidence: z.string() }).optional(),
   checkpoint: z.object({ choice: checkpointChoice, response: z.string() }).optional(),
 });
@@ -69,6 +72,10 @@ export const historyPageSchema = z.object({ runs: z.array(historyRunSchema), nex
 export const historyLogSchema = historyRunSchema.extend({
   steps: z.array(z.object({ id: z.string(), title: z.string() })),
   events: z.array(runEventSchema),
+  workflow: workflowSchema.optional(),
+  inputs: fieldValues.optional(),
+  results: z.record(z.string(), fieldValues).optional(),
+  objective: z.string().optional(),
 });
 
 export type RunOptions = z.output<typeof runOptionsSchema>;

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isRunning, type checkpointReplySchema, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
 import { preflight, renderText } from "../shared/authoring.ts";
 import { defaultRetryMessage, fieldValues, retryLimit, waitsForTurnOnEntry, type Workflow } from "../shared/workflow.ts";
-import { belongsToPrompt, evidence, initialObjective, scrub, type Turn } from "./evidence.ts";
+import { belongsToPrompt, evidence, historyRedactor, historyValue, historyValues, initialObjective, scrub, type Turn } from "./evidence.ts";
 import type { Judge } from "./openai.ts";
 import type { Store } from "./store.ts";
 import type { z } from "zod";
@@ -14,6 +14,7 @@ export interface AgentPort {
 }
 
 type EventDetails = Omit<RunEvent, "id" | "time" | "text">;
+type PromptRecord = Pick<RunEvent, "prompt" | "bindings">;
 type RunStore = Pick<Store, "get" | "put" | "archive">;
 
 export class Runner {
@@ -90,7 +91,8 @@ export class Runner {
     run.results[step.id] = { choice, response };
     run.status = "judging";
     this.save(run, choice === "approved" ? "User approved the checkpoint." : "User declined the checkpoint.", {
-      checkpoint: { choice, response: scrub(response) }, nextStepId: step[choice] ?? undefined,
+      checkpoint: { choice, response: redactForRun(run)(response) }, nextStepId: step[choice] ?? undefined,
+      outputs: historyValues(run.results[step.id], redactForRun(run)),
     });
     await this.advance(run, step[choice], agent);
     return this.get(agentId) ?? run;
@@ -113,9 +115,9 @@ export class Runner {
     if (!run || run.status !== "waiting" || (turnId && run.lastJudgedTurn === turnId)
         || this.shutdown.signal.aborted) return;
     if (run.turnId && turnId && run.turnId !== turnId) return;
-    if (!turnId || outcome !== "completed") {
-      this.finish(run, "paused", outcome === "completed" ? "Paseo did not report the completed turn ID." : `Agent turn ${outcome}. Workflow paused.`,
-        { turnId: turnId ?? undefined });
+    const interruption = outcome === "completed" ? undefined : `Agent turn ${outcome}. Workflow paused.`;
+    if (!turnId) {
+      this.finish(run, "paused", interruption ?? "Paseo did not report the completed turn ID.");
       return;
     }
     // Claim the event durably before any asynchronous read or model call.
@@ -126,29 +128,42 @@ export class Runner {
       const turn = await agent.latestTurn();
       if (!this.current(run)) return;
       if (turn?.id !== turnId || (run.messageId && !belongsToPrompt(turn, run.messageId))) {
-        this.finish(run, "paused", "The completed turn could not be matched to this workflow.", { turnId });
+        this.finish(run, "paused", interruption ?? "The completed turn could not be matched to this workflow.", { turnId });
         return;
       }
-      if (!run.objective) run.objective = initialObjective(turn);
       const step = run.workflow.steps.find(({ id }) => id === run.stepId);
+      const final = turn.items.findLast((item) => item.type === "assistant_message");
+      const transcript = () => {
+        const redact = redactForRun(run);
+        return {
+          answer: final?.type === "assistant_message" ? redact(final.text).slice(-12000) : undefined,
+          prompt: !run.messageId ? initialObjective(turn, redact) || undefined : undefined,
+        };
+      };
+      if (interruption) {
+        this.finish(run, "paused", interruption, { turnId, ...transcript() });
+        return;
+      }
+      let outputs: RunEvent["outputs"];
       if (step?.kind === "agent" && step.outputs?.length) {
-        const answer = turn.items.findLast((item) => item.type === "assistant_message");
-        const block = answer?.type === "assistant_message" && answer.text.match(/```json\s*([\s\S]*?)\s*```\s*$/i)?.[1];
+        const block = final?.type === "assistant_message" && final.text.match(/```json\s*([\s\S]*?)\s*```\s*$/i)?.[1];
         let values: unknown;
         try { if (block && block.length <= 50000) values = JSON.parse(block); } catch { /* Report the missing format below. */ }
         const result = fieldValues.safeParse(values);
         if (!result.success || step.outputs.some((name) => !Object.hasOwn(result.data, name))) {
-          this.finish(run, "paused", `"${step.title}" did not return the declared JSON results.`, { turnId });
+          this.finish(run, "paused", `"${step.title}" did not return the declared JSON results.`, { turnId, ...transcript() });
           return;
         }
         run.results[step.id] = Object.fromEntries(step.outputs.map((key) => [key, result.data[key]]));
+        outputs = historyValues(run.results[step.id], redactForRun(run));
       }
-      this.save(run, "Agent turn completed.", { turnId, nextStepId: run.nextStep ?? undefined });
+      if (!run.objective) run.objective = initialObjective(turn, redactForRun(run));
+      this.save(run, "Agent turn completed.", { turnId, nextStepId: run.nextStep ?? undefined, ...transcript(), outputs });
       run.turnId = null;
       run.messageId = null;
       await this.advance(run, run.nextStep, agent, turn);
     } catch {
-      if (this.current(run)) this.finish(run, "error", "Could not read the completed agent turn.", { turnId });
+      if (this.current(run)) this.finish(run, interruption ? "paused" : "error", interruption ?? "Could not read the completed agent turn.", { turnId });
     }
   }
 
@@ -184,20 +199,24 @@ export class Runner {
           case "end":
             this.finish(run, "completed", "Workflow complete.");
             return;
-          case "checkpoint":
-            run.checkpoint = { id: randomUUID(), message: renderText(step.message, run.inputs, run.results) };
+          case "checkpoint": {
+            const rendered = renderPrompt(run, step.message);
+            run.checkpoint = { id: randomUUID(), message: rendered.text };
             run.status = "awaiting-input";
-            this.save(run, "Waiting for your decision.");
+            this.save(run, "Waiting for your decision.", rendered.record);
             return;
+          }
           case "agent": {
             const observe = silent || waitsForTurnOnEntry(run.workflow, step);
             if (observe) {
               const snapshot = observed === undefined ? await agent.snapshot() : { turnId: observed };
               if (this.current(run)) this.wait(run, step.next, snapshot.turnId, null);
             } else {
-              const input = renderText(step.input, run.inputs, run.results);
-              if (!run.objective) run.objective = scrub(input);
-              await this.send(run, agent, step.next, withOutputs(input, step.outputs), turn);
+              const input = renderPrompt(run, step.input);
+              if (!run.objective) run.objective = input.record.prompt;
+              await this.send(run, agent, step.next, withOutputs(input.text, step.outputs), {
+                ...input.record, prompt: withOutputs(input.record.prompt, step.outputs),
+              }, turn);
             }
             return;
           }
@@ -207,9 +226,10 @@ export class Runner {
               if (this.current(run)) this.wait(run, step.id, snapshot.turnId, null);
               return;
             }
-            this.save(run, `Judging ${step.title || "the turn"} with Luna.`, { turnId: turn.id });
-            const decision = { prompt: scrub(renderText(step.prompt, run.inputs, run.results)).slice(0, 50000), outcomes: step.outcomes };
-            const usedEvidence = evidence(run.objective, turn, run.includeToolOutput);
+            const rendered = renderPrompt(run, step.prompt);
+            const decision = { prompt: rendered.record.prompt, outcomes: step.outcomes };
+            this.save(run, `Judging ${step.title || "the turn"} with Luna.`, { turnId: turn.id, ...rendered.record });
+            const usedEvidence = evidence(run.objective, turn, run.includeToolOutput, redactForRun(run));
             const result = await this.judge.decide(decision, usedEvidence, signal);
             if (!await this.stillOwnsTurn(run, agent, turn)) return;
             const outcome = step.outcomes.find(({ id }) => id === result.outcomeId);
@@ -218,7 +238,7 @@ export class Runner {
             this.save(run, `${step.title || "Decision"} → ${outcome.label}${result.confidence === undefined ? "" : ` (${Math.round(result.confidence * 100)}%)`}`, {
               turnId: turn.id, outcome: { id: outcome.id, label: outcome.label, confidence: result.confidence },
               nextStepId: outcome.target ?? undefined,
-              judgment: { decision, evidence: usedEvidence },
+              judgment: { decision, evidence: usedEvidence }, bindings: rendered.record.bindings,
             });
             target = outcome.target;
             break;
@@ -242,20 +262,27 @@ export class Runner {
               this.wait(run, afterTurn, observed ?? null, null);
               return;
             }
-            let message = renderText(step.message.trim() || defaultRetryMessage, run.inputs, run.results);
+            const rendered = renderPrompt(run, step.message.trim() || defaultRetryMessage);
+            let message = rendered.text;
+            let recordedMessage = rendered.record.prompt;
             if (step.corrections && turn) {
               try {
-                message = await this.judge.corrections(message, review, evidence(run.objective, turn, run.includeToolOutput), signal);
+                const redact = redactForRun(run);
+                message = await this.judge.corrections(recordedMessage, review, evidence(run.objective, turn, run.includeToolOutput, redact), signal);
+                recordedMessage = redact(message);
               } catch {
                 if (this.current(run)) this.save(run, "Could not generate corrections. Using the retry instructions.");
               }
             }
             if (!this.current(run)) return;
             if (destination?.kind === "agent") run.stepId = destination.id;
-            await this.send(run, agent, afterTurn, withOutputs(message, destination?.kind === "agent" ? destination.outputs : undefined), turn, () => {
+            const outputs = destination?.kind === "agent" ? destination.outputs : undefined;
+            await this.send(run, agent, afterTurn, withOutputs(message, outputs), {
+              ...rendered.record, prompt: withOutputs(recordedMessage, outputs),
+            }, turn, (messageId) => {
               run.retries[step.id] = used + 1;
               this.save(run, `Retry ${used + 1} of ${limit} for ${step.title || "this step"}.`, {
-                stepId: step.id, turnId: turn?.id, nextStepId: step.next ?? undefined,
+                stepId: step.id, turnId: turn?.id, nextStepId: step.next ?? undefined, messageId,
               });
             });
             return;
@@ -271,11 +298,12 @@ export class Runner {
     }
   }
 
-  private async send(run: StoredRun, agent: AgentPort, next: string | null, text: string, turn?: Turn, recordRetry?: () => void) {
+  private async send(run: StoredRun, agent: AgentPort, next: string | null, text: string, record: PromptRecord,
+    turn?: Turn, recordRetry?: (messageId: string) => void) {
     if (!await this.stillOwnsTurn(run, agent, turn)) return;
     const messageId = randomUUID();
-    recordRetry?.();
-    this.wait(run, next, null, messageId, scrub(text));
+    recordRetry?.(messageId);
+    this.wait(run, next, null, messageId, record);
     try {
       await agent.send(text, messageId);
     } catch {
@@ -298,12 +326,12 @@ export class Runner {
     return true;
   }
 
-  private wait(run: StoredRun, next: string | null, turnId: string | null, messageId: string | null, prompt?: string) {
+  private wait(run: StoredRun, next: string | null, turnId: string | null, messageId: string | null, record?: PromptRecord) {
     run.status = "waiting";
     run.turnId = turnId;
     run.messageId = messageId;
     run.nextStep = next;
-    this.save(run, messageId ? "Sent instructions. Waiting for the agent turn." : "Observing the agent without sending instructions.", { prompt });
+    this.save(run, messageId ? "Sent instructions. Waiting for the agent turn." : "Observing the agent without sending instructions.", record);
   }
 
   private current(run: StoredRun) {
@@ -327,6 +355,21 @@ export class Runner {
     });
     this.store.put(run);
   }
+}
+
+function renderPrompt(run: StoredRun, template: string) {
+  const text = renderText(template, run.inputs, run.results);
+  const bindings: Record<string, string> = {};
+  const redact = redactForRun(run);
+  const redacted = renderText(template, run.inputs, run.results, (name, value) => {
+    bindings[name] = historyValue(name, value, redact);
+    return bindings[name];
+  });
+  return { text, record: { prompt: redact(redacted).slice(0, 50000), bindings: Object.keys(bindings).length ? bindings : undefined } };
+}
+
+function redactForRun(run: StoredRun) {
+  return historyRedactor([run.inputs, ...Object.values(run.results)]);
 }
 
 function withOutputs(input: string, outputs?: string[]) {

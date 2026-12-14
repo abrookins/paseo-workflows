@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import type { z } from "zod";
-import { historyLogSchema, historyPageSchema } from "../shared/run";
+import { historyLogSchema, historyPageSchema, isRunning, type RunEvent } from "../shared/run";
+import { routes } from "../shared/workflow";
+import { Graph } from "./graph";
 
 type Page = z.output<typeof historyPageSchema>;
 type Log = z.output<typeof historyLogSchema>;
@@ -17,6 +19,8 @@ export function HistoryPanel() {
   const selected = page?.runs.find(({ id }) => id === selectedId) ?? page?.runs[0];
   const runId = selected?.id;
   const agentId = selected?.agentId;
+  const status = log && log.id === runId ? log.status : selected?.status;
+  const live = Boolean(status && isRunning(status));
 
   function loadPage(cursor?: string) {
     setLoading(true);
@@ -45,18 +49,32 @@ export function HistoryPanel() {
 
   useEffect(() => {
     if (!runId || !agentId) return;
-    setLog(null);
     setLogError("");
     function receive({ source, data }: MessageEvent) {
       if (source !== window.parent || data?.type !== "history.detail" || data.runId !== runId) return;
       const result = historyLogSchema.safeParse(data.result);
-      if (result.success) setLog(result.data);
-      else setLogError(typeof data.error === "string" ? data.error : "This run is unavailable.");
+      if (result.success) {
+        setLog(result.data);
+        setLogError("");
+        setPage((current) => current && ({
+          ...current, runs: current.runs.map((run) => run.id === runId
+            ? { ...run, status: result.data.status, updatedAt: result.data.updatedAt } : run),
+        }));
+      } else {
+        setLog(null);
+        setLogError(typeof data.error === "string" ? data.error : "This run is unavailable.");
+      }
     }
     window.addEventListener("message", receive);
     send({ type: "history.log", runId, agentId });
     return () => window.removeEventListener("message", receive);
   }, [runId, agentId, refresh]);
+
+  useEffect(() => {
+    if (!runId || !agentId || !live) return;
+    const interval = window.setInterval(() => send({ type: "history.log", runId, agentId }), 1800);
+    return () => window.clearInterval(interval);
+  }, [runId, agentId, live]);
 
   return <section className="workflow-history" aria-label="Workflow history">
     <div className="section-head history-heading">
@@ -82,44 +100,128 @@ export function HistoryPanel() {
         {page?.nextCursor && <button type="button" className="button small" disabled={loading}
           onClick={() => loadPage(page.nextCursor ?? undefined)}>Load older runs</button>}
       </div>
-      <article className="history-log" aria-label="Event log">
-        <h3>Event log</h3>
+      <article className="history-log" aria-label="Run timeline">
         {logError && <p className="run-error" role="alert">{logError}</p>}
-        {log && log.id === runId ? <EventLog log={log} /> : !logError && <p className="help" role="status">Loading events…</p>}
+        {log && log.id === runId ? <EventLog key={runId} log={log} /> : !logError && <p className="help" role="status">Loading events…</p>}
       </article>
     </div>}
   </section>;
 }
 
 function EventLog({ log }: { log: Log }) {
+  const [cursor, setCursor] = useState<number | null>(null);
+  const last = log.events.length - 1;
+  const index = Math.min(cursor ?? last, last);
+  const event = log.events[index];
   const steps = new Map(log.steps.map(({ id, title }) => [id, title || id]));
+  const stepTitle = (id?: string) => id ? steps.get(id) ?? id : "Workflow";
+  const step = log.workflow?.steps.find(({ id }) => id === event?.stepId);
+  const route = step && event?.nextStepId ? routes(step).find(({ id, target }) =>
+    target === event.nextStepId && (event.outcome?.id ?? event.checkpoint?.choice ?? id) === id) : undefined;
+  const setIndex = (value: number) => setCursor(value === last ? null : value);
+  const latestOutputs = Object.entries(log.results ?? {}).filter(([, values]) => Object.keys(values).length);
+
   return <>
-    <dl className="history-fields">
-      <dt>Session ID</dt><dd><code>{log.agentId}</code></dd>
-      <dt>Run ID</dt><dd><code>{log.id}</code></dd>
-    </dl>
-    <ol className="history-events">
-      {log.events.map((event, index) => <li key={event.id ?? index} className="history-event">
-        <div className="section-head">
-          <strong>{event.stepId ? steps.get(event.stepId) ?? event.stepId : "Workflow"}</strong>
-          <time dateTime={event.time}>{formatTime(event.time)}</time>
-        </div>
-        {!event.outcome && <p>{event.text}</p>}
-        <dl className="history-fields">
-          {event.outcome && <><dt>Judge outcome</dt><dd>{event.outcome.label}
-            {event.outcome.confidence !== undefined && ` (${Math.round(100 * event.outcome.confidence)}%)`}</dd></>}
-          {event.nextStepId && <><dt>Next step</dt><dd>{steps.get(event.nextStepId) ?? event.nextStepId}</dd></>}
-          {event.turnId && <><dt>Turn ID</dt><dd><code>{event.turnId}</code></dd></>}
-          {event.messageId && <><dt>Prompt ID</dt><dd><code>{event.messageId}</code></dd></>}
-          {event.id && <><dt>Event ID</dt><dd><code>{event.id}</code></dd></>}
-          {event.checkpoint?.response && <><dt>Your response</dt><dd>{event.checkpoint.response}</dd></>}
-        </dl>
-        {event.prompt && <details><summary>Sent prompt</summary><pre>{event.prompt}</pre></details>}
-        {event.judgment && event.id && <DecisionReview eventId={event.id} runId={log.id} agentId={log.agentId}
-          prompt={event.judgment.decision.prompt} evidence={event.judgment.evidence} />}
-      </li>)}
-    </ol>
+    {event && <div className="history-timeline">
+      <div className="section-head"><h3>{stepTitle(event.stepId)}</h3><time dateTime={event.time}>{formatTime(event.time)}</time></div>
+      <div className="history-scrubber">
+        <button className="button small" type="button" disabled={index === 0} onClick={() => setIndex(index - 1)}>Previous event</button>
+        <input type="range" aria-label="Timeline position" min={0} max={last} value={index} disabled={last === 0}
+          aria-valuetext={`Event ${index + 1} of ${last + 1}. ${stepTitle(event.stepId)}. ${event.text}`}
+          onChange={(change) => setIndex(Number(change.target.value))} />
+        <button className="button small" type="button" disabled={index === last} onClick={() => setIndex(index + 1)}>Next event</button>
+      </div>
+      <div className="history-position" aria-live="polite">{index + 1} of {last + 1} events</div>
+    </div>}
+    {log.workflow && <section className="history-canvas" aria-label="Recorded workflow graph">
+      <Graph workflow={log.workflow} selected={event?.stepId ?? null} selectedRoute={step && route ? `${step.id}/${route.id}` : undefined} />
+    </section>}
+    <div className="history-inspect">
+      <section className="history-event-picker" aria-label="Events">
+        <h3>Events</h3>
+        <ol className="history-events">
+          {log.events.map((item, i) => <li key={item.id ?? i}>
+            <button type="button" aria-current={i === index ? "step" : undefined} onClick={() => setIndex(i)}>
+              <strong>{stepTitle(item.stepId)}</strong><span>{item.text}</span>
+            </button>
+          </li>)}
+        </ol>
+      </section>
+      <div className="history-details">
+        {event && <EventDetails key={event.id ?? index} event={event} log={log} stepTitle={stepTitle} />}
+        <section className="history-event" aria-label="Workflow inputs">
+          <h3>Workflow inputs</h3>
+          {Object.keys(log.inputs ?? {}).length
+            ? <Values values={Object.fromEntries(Object.entries(log.inputs!).map(([name, value]) => [`input.${name}`, value]))} />
+            : <p>{log.inputs ? "This run has no named inputs." : "This run has no saved input values."}</p>}
+          {log.objective && <details><summary>Judge context</summary><pre>{log.objective}</pre></details>}
+        </section>
+        {latestOutputs.length > 0 && <details className="history-event">
+          <summary>Latest outputs by step</summary>
+          {latestOutputs.map(([id, values]) => <div key={id}><h3>{stepTitle(id)}</h3><Values values={values} /></div>)}
+        </details>}
+        <details className="history-event">
+          <summary>Run identifiers</summary>
+          <dl className="history-fields">
+            <dt>Session ID</dt><dd><code>{log.agentId}</code></dd>
+            <dt>Run ID</dt><dd><code>{log.id}</code></dd>
+          </dl>
+        </details>
+      </div>
+    </div>
   </>;
+}
+
+function Values({ values }: { values: Record<string, string> }) {
+  return <dl className="history-values">
+    {Object.entries(values).map(([key, value]) => <div key={key}>
+      <dt><code>{key}</code></dt>
+      <dd>{value || <span className="help">Empty</span>}</dd>
+    </div>)}
+  </dl>;
+}
+
+function EventDetails({ event, log, stepTitle }: { event: RunEvent; log: Log; stepTitle: (id?: string) => string }) {
+  const related = log.events.filter((item) => event.messageId ? item.messageId === event.messageId
+    : event.turnId && item.turnId === event.turnId && item.stepId === event.stepId);
+  const bindings = event.bindings ?? related.find((item) => item.bindings)?.bindings;
+  const prompt = event.prompt ?? event.judgment?.decision.prompt ?? related.find((item) => item.prompt)?.prompt;
+  const output = event.outputs || event.answer ? event : related.findLast((item) => item.outputs || item.answer);
+  const completedTurn = [event, ...related].find(({ text }) => text === "Agent turn completed.")?.turnId;
+  const priorEvidence = completedTurn && log.events.find(({ turnId, judgment }) => turnId === completedTurn && judgment)?.judgment?.evidence;
+  const answer = output?.answer ?? (priorEvidence ? savedAnswer(priorEvidence) : undefined);
+  return <section className="history-event" aria-label="Selected event">
+    <h3>{event.text}</h3>
+    <dl className="history-fields">
+      {event.outcome && <><dt>Judge outcome</dt><dd>{event.outcome.label}
+        {event.outcome.confidence !== undefined && ` (${Math.round(100 * event.outcome.confidence)}%)`}</dd></>}
+      {event.nextStepId && <><dt>Next step</dt><dd>{stepTitle(event.nextStepId)}</dd></>}
+      {event.turnId && <><dt>Turn ID</dt><dd><code>{event.turnId}</code></dd></>}
+      {event.checkpoint?.response && !event.outputs && <><dt>Your response</dt><dd>{event.checkpoint.response}</dd></>}
+    </dl>
+    {bindings && <><h3>Template values</h3><Values values={bindings} /></>}
+    {output?.outputs && <><h3>Step outputs</h3><Values values={output.outputs} /></>}
+    {prompt && <details><summary>Resolved prompt</summary><pre>{prompt}</pre></details>}
+    {answer && <details><summary>Agent response</summary><pre>{answer}</pre></details>}
+    {event.judgment && event.id && <DecisionReview eventId={event.id} runId={log.id} agentId={log.agentId}
+      prompt={event.judgment.decision.prompt} evidence={event.judgment.evidence} />}
+    {(event.id || event.messageId) && <details>
+      <summary>Event identifiers</summary>
+      <dl className="history-fields">
+        {event.messageId && <><dt>Prompt ID</dt><dd><code>{event.messageId}</code></dd></>}
+        {event.id && <><dt>Event ID</dt><dd><code>{event.id}</code></dd></>}
+      </dl>
+    </details>}
+  </section>;
+}
+
+function savedAnswer(evidence: string) {
+  try {
+    const answer: unknown = JSON.parse(evidence)?.final_assistant_answer;
+    return typeof answer === "string" ? answer : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function DecisionReview({ eventId, runId, agentId, prompt, evidence }: {

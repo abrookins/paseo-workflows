@@ -47,15 +47,17 @@ export function arrangeWorkflow(draft: WorkflowDraft, preserve = false): Workflo
 
 const variable = /\{\{\s*(input\.[\w-]+|step\.[\w-]+\.[\w-]+)\s*\}\}/g;
 
-export function renderText(text: string, inputs: Record<string, string>, results: Record<string, Record<string, string>>) {
+export function renderText(text: string, inputs: Record<string, string>, results: Record<string, Record<string, string>>,
+  format?: (name: string, value: string) => string) {
   const rendered = text.replace(variable, (_, name: string) => {
     const [kind, id, field] = name.split(".");
     const values = kind === "input" ? inputs : Object.hasOwn(results, id) ? results[id] : {};
     const key = kind === "input" ? id : field;
     if (!Object.hasOwn(values, key)) throw new Error(`No value is available for ${name}.`);
-    return values[key];
+    const value = values[key];
+    return format ? format(name, value) : value;
   });
-  if (rendered.length > 50000) throw new Error("The rendered step text exceeds 50,000 characters.");
+  if (!format && rendered.length > 50000) throw new Error("The rendered step text exceeds 50,000 characters.");
   return rendered;
 }
 

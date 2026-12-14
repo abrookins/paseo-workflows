@@ -147,16 +147,20 @@ test("Paseo verifies credentials, runs in the open session, and keeps both run l
   await frame.getByRole("button", { name: "History", exact: true }).click();
   const historyRows = frame.getByRole("group", { name: "Workflow runs" }).getByRole("button");
   await historyRows.nth(1).click();
-  const eventLog = frame.getByRole("article", { name: "Event log" });
+  const eventLog = frame.getByRole("article", { name: "Run timeline" });
+  await eventLog.getByText("Run identifiers", { exact: true }).click();
   await eventLog.getByText(result.id, { exact: true }).waitFor();
   await eventLog.getByText(agent.agentId, { exact: true }).waitFor();
   const decisions = result.events.filter(({ outcome }) => outcome);
   assert.deepEqual(decisions.map(({ outcome, nextStepId }) => [outcome.id, nextStepId]), [["fail", "retry"], ["pass", "end"]]);
   for (const decision of decisions) {
     assert.ok(decision.turnId);
-    const row = eventLog.locator("li").filter({ hasText: decision.id });
-    await row.getByText(decision.turnId, { exact: true }).waitFor();
-    await row.getByText("Next step", { exact: true }).waitFor();
+    const index = result.events.findIndex(({ id }) => id === decision.id);
+    const events = eventLog.getByRole("region", { name: "Events", exact: true });
+    await events.getByRole("button").nth(index).click();
+    const details = eventLog.getByRole("region", { name: "Selected event" });
+    await details.getByText(decision.turnId, { exact: true }).waitFor();
+    await details.getByText("Next step", { exact: true }).waitFor();
   }
   assert.deepEqual(pageErrors, []);
   if (process.env.WORKFLOWS_SCREENSHOT) await page.screenshot({ path: process.env.WORKFLOWS_SCREENSHOT });

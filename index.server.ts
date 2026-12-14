@@ -73,7 +73,9 @@ export default function contribute(server: PluginServerContext) {
   }
 
   function summarize(run: NonNullable<ReturnType<Runner["get"]>>) {
-    return runSummarySchema.parse({ ...run, events: run.events.map(({ judgment, prompt, ...event }) => event) });
+    return runSummarySchema.parse({
+      ...run, events: run.events.map(({ judgment, prompt, bindings, outputs, answer, ...event }) => event),
+    });
   }
 
   async function start(options: RunOptions, paseo: Paseo) {

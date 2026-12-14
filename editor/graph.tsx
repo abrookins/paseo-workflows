@@ -1,7 +1,7 @@
-import { memo, useCallback, useLayoutEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   Background, BaseEdge, Controls, Handle, MarkerType, Position, ReactFlow,
-  getSmoothStepPath, useNodesStore, useReactFlow, type Edge, type EdgeProps, type Node, type NodeProps,
+  getSmoothStepPath, useInternalNode, useNodesStore, useReactFlow, useViewportStore, type Edge, type EdgeProps, type Node, type NodeProps,
   type OnConnect, type OnDelete, type OnEdgesChange, type OnNodesChange,
 } from "@xyflow/react";
 import { loopRoutes, removeStep, routes, setRoute, stepTypes, type Step, type Workflow } from "../shared/workflow";
@@ -105,12 +105,31 @@ function SyncNodes({ nodes }: { nodes: WorkflowNode[] }) {
   return null;
 }
 
-export function Graph({ workflow, selected, select, edit, connect }: {
+function FocusCompactHistoryStep({ id }: { id: string }) {
+  const paneWidth = useViewportStore(({ width }) => width);
+  const node = useInternalNode(id);
+  const { setCenter, getZoom, viewportInitialized } = useReactFlow();
+  const x = node?.internals.positionAbsolute.x;
+  const y = node?.internals.positionAbsolute.y;
+  const width = node?.measured.width;
+  const height = node?.measured.height;
+  useEffect(() => {
+    if (!viewportInitialized || !paneWidth || paneWidth >= 500 || !width || !height || x === undefined || y === undefined) return;
+    const frame = requestAnimationFrame(() => {
+      void setCenter(x + width / 2, y + height / 2, { zoom: Math.max(0.75, getZoom()) });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [id, x, y, width, height, paneWidth, viewportInitialized, setCenter, getZoom]);
+  return null;
+}
+
+export function Graph({ workflow, selected, selectedRoute, select, edit, connect }: {
   workflow: Workflow;
   selected: string | null;
-  select: (id: string | null) => void;
-  edit: (update: (workflow: Workflow) => Workflow) => void;
-  connect: (id: string, route: string, target: string | null) => void;
+  selectedRoute?: string;
+  select?: (id: string | null) => void;
+  edit?: (update: (workflow: Workflow) => Workflow) => void;
+  connect?: (id: string, route: string, target: string | null) => void;
 }) {
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
   const { steps, defaultRetries } = workflow;
@@ -144,13 +163,13 @@ export function Graph({ workflow, selected, select, edit, connect }: {
       }
       return [{
         id, source: step.id, sourceHandle: route.id, target: target.id, targetHandle: "in", type: "route",
-        label, data: { loop, lane, output: index }, selected: id === selectedEdge,
+        label, data: { loop, lane, output: index }, selected: id === (selectedRoute ?? selectedEdge),
         ariaLabel: `${route.label || "Connection"}${loop ? " loop" : ""}. ${step.title || step.id} to ${target.title || target.id}`,
         markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color },
         style: { stroke: color, strokeDasharray: loop ? "6 5" : undefined },
       }];
     }));
-  }, [workflow, selectedEdge]);
+  }, [workflow, selectedEdge, selectedRoute]);
 
   const nodesChanged = useCallback<OnNodesChange<WorkflowNode>>((changes) => {
     const positions = new Map<string, Step["position"]>();
@@ -162,8 +181,8 @@ export function Graph({ workflow, selected, select, edit, connect }: {
         else if (change.id === selected) selection ??= null;
       }
     }
-    if (selection !== undefined) select(selection);
-    if (positions.size) edit((current) => ({ ...current, steps: current.steps.map((step) => {
+    if (selection !== undefined) select?.(selection);
+    if (positions.size) edit?.((current) => ({ ...current, steps: current.steps.map((step) => {
       const position = positions.get(step.id);
       return position ? { ...step, position } : step;
     }) }));
@@ -173,14 +192,14 @@ export function Graph({ workflow, selected, select, edit, connect }: {
       if (change.type !== "select") continue;
       if (change.selected) {
         setSelectedEdge(change.id);
-        select(null);
+        select?.(null);
       } else {
         setSelectedEdge((previous) => previous === change.id ? null : previous);
       }
     }
   }, [select]);
   const deleteSelection = useCallback<OnDelete<WorkflowNode, WorkflowEdge>>(({ nodes, edges }) => {
-    edit((current) => {
+    edit?.((current) => {
       const next = nodes.reduce((result, { id }) => removeStep(result, id), current);
       return { ...next, steps: next.steps.map((step) => edges.reduce((result, edge) => {
         if (edge.source !== result.id || !edge.sourceHandle) return result;
@@ -189,10 +208,10 @@ export function Graph({ workflow, selected, select, edit, connect }: {
       }, step)) };
     });
     setSelectedEdge(null);
-    select(null);
+    select?.(null);
   }, [edit, select]);
   const wire = useCallback<OnConnect>(({ source, sourceHandle, target }) => {
-    if (sourceHandle) connect(source, sourceHandle, target);
+    if (sourceHandle) connect?.(source, sourceHandle, target);
   }, [connect]);
 
   return <ReactFlow
@@ -200,18 +219,21 @@ export function Graph({ workflow, selected, select, edit, connect }: {
     edges={edges}
     nodeTypes={nodeTypes}
     edgeTypes={edgeTypes}
-    onNodesChange={nodesChanged}
-    onEdgesChange={edgesChanged}
-    onPaneClick={() => select(null)}
-    onDelete={deleteSelection}
-    onConnect={wire}
+    onNodesChange={edit ? nodesChanged : undefined}
+    onEdgesChange={edit ? edgesChanged : undefined}
+    onPaneClick={select ? () => select(null) : undefined}
+    onDelete={edit ? deleteSelection : undefined}
+    onConnect={connect ? wire : undefined}
+    nodesDraggable={Boolean(edit)}
+    nodesConnectable={Boolean(connect)}
+    elementsSelectable={Boolean(edit)}
     fitView
     fitViewOptions={fitOptions}
     connectionRadius={26}
     connectionDragThreshold={3}
     minZoom={0.18}
     maxZoom={1.8}
-    deleteKeyCode={deleteKeys}
+    deleteKeyCode={edit ? deleteKeys : null}
     multiSelectionKeyCode={null}
     selectionKeyCode={null}
     edgesReconnectable={false}
@@ -221,6 +243,7 @@ export function Graph({ workflow, selected, select, edit, connect }: {
   >
     <Background gap={22} size={1} color="#303844" />
     <SyncNodes nodes={nodes} />
+    {!edit && selected && <FocusCompactHistoryStep id={selected} />}
     <Controls position="bottom-left" showInteractive={false} fitViewOptions={fitOptions} />
   </ReactFlow>;
 }

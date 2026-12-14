@@ -85,10 +85,13 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
       <label className="field">Objective <textarea rows={3} maxLength={12000} value={objective}
         placeholder="Optional context for the judge"
         onChange={(event) => setObjective(event.target.value)} /></label>
-      {workflow.inputs?.map(({ name, label, required }) => <label key={name} className="field">{label}
-        <textarea rows={2} value={inputs[name] ?? ""} required={required} maxLength={4000}
-          onChange={(event) => setInputs((previous) => ({ ...previous, [name]: event.target.value }))} />
-      </label>)}
+      {Boolean(workflow.inputs?.length) && <fieldset className="run-inputs">
+        <legend>Workflow inputs</legend>
+        {workflow.inputs?.map(({ name, label, required }) => <label key={name} className="field">{label}
+          <textarea rows={2} value={inputs[name] ?? ""} required={required} maxLength={4000}
+            onChange={(event) => setInputs((previous) => ({ ...previous, [name]: event.target.value }))} />
+        </label>)}
+      </fieldset>}
       <label className="switch"><input type="checkbox" checked={includeToolOutput}
         onChange={(event) => setIncludeToolOutput(event.target.checked)} /> Include shell output excerpts</label>
       <p className="help">Workflows sends turn evidence to OpenAI and keeps the redacted evidence in run history for review. Shell excerpts are included when selected.</p>
