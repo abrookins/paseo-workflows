@@ -54,6 +54,16 @@ export class Store {
     return workflow;
   }
 
+  deleteDefinition(previous: Workflow) {
+    const workflows = this.definitions(() => []);
+    const current = workflows.find(({ id }) => id === previous.id);
+    if (JSON.stringify(current) !== JSON.stringify(previous)) {
+      throw new Error("This workflow changed in another editor. Reopen it before deleting.");
+    }
+    write(join(this.directory, "definitions.json"), workflows.filter(({ id }) => id !== previous.id));
+    return { id: previous.id };
+  }
+
   get(agentId: string) {
     const stored = read(this.runPath(agentId));
     return stored === undefined ? null : storedRunSchema.parse(stored);

@@ -47,6 +47,11 @@ h1 { margin-top: 4px; font-size: 23px; font-weight: 680; letter-spacing: -0.04em
 .button.accent:hover { background: #c0f0dc; border-color: #c0f0dc; }
 .button.danger { color: #f3a2a9; background: transparent; }
 .button.danger:hover { background: #41292e; }
+.confirmation { max-width: min(380px, calc(100% - 32px)); border: 1px solid #394450; border-radius: 10px; background: var(--panel); color: inherit; padding: 20px; }
+.confirmation::backdrop { background: rgb(0 0 0 / 60%); }
+.confirmation h2 { font-size: 17px; overflow-wrap: anywhere; }
+.confirmation p { font-size: 13px; margin: 10px 0; }
+.confirmation .outcome-buttons { justify-content: flex-end; margin-top: 18px; }
 .button.small { min-height: 29px; padding: 0 8px; }
 .icon-button { border: 0; background: transparent; color: var(--muted); font-size: 23px; min-width: 30px; min-height: 30px; border-radius: 6px; }
 .icon-button:hover { color: #fff; background: #303a47; }

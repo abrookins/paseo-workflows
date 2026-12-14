@@ -126,6 +126,41 @@ test("edits an OpenAPI input schema and sends typed values from the start form",
   assert.deepEqual(await page.evaluate(() => window.started.inputs), { pr: 2923, publish: false, paths: ["src", "tests"] });
 });
 
+test("asks before sending a delete request", { timeout: 15000 }, async (t) => {
+  const workflow = createWorkflow("delete-example", "Example workflow");
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:900px"></iframe>
+    <script>
+      window.addEventListener("message", ({ data, source }) => {
+        if (data.type === "workflow.ready") source.postMessage({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} }, "*");
+        if (data.type === "workflow.delete") {
+          window.deleteRequest = data;
+          source.postMessage({ type: "workflow.deleted", ok: true }, "*");
+        }
+      });
+    </script>
+  ` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  await frame.getByRole("button", { name: "Workflow settings" }).click();
+  const remove = frame.getByRole("button", { name: "Delete workflow", exact: true });
+  await remove.click();
+  const confirmation = frame.getByRole("dialog", { name: "Delete Example workflow?" });
+  await confirmation.getByRole("button", { name: "Cancel" }).click();
+  await confirmation.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => window.deleteRequest), undefined);
+  await remove.click();
+  await confirmation.getByRole("button", { name: "Delete workflow" }).click();
+  await frame.getByRole("status").getByText("Workflow deleted. Run history was kept.").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.deleteRequest), { type: "workflow.delete", confirmed: true });
+});
+
 test("keeps shortcut branches and retry returns clear of cards", { timeout: 25000 }, async (t) => {
   const workflow = createWorkflow("branch-layout", "Branch layout");
   const decision = workflow.steps.find(({ id }) => id === "decision");

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { exampleWorkflow } from "../shared/workflow.ts";
 import { runOptionsSchema } from "../shared/run.ts";
+import { deleteWorkflow } from "../shared/contracts.ts";
 import { evidence } from "../server/evidence.ts";
 import { Runner } from "../server/runner.ts";
 import { Store } from "../server/store.ts";
@@ -93,6 +94,24 @@ test("keeps the step and turn log after another run in the same session", async 
   assert(log.events.some(({ stepId, nextStepId }) => stepId === "retry" && nextStepId === "agent"));
   assert(log.events.every(({ id }) => id));
   assert.equal(new Set(log.events.map(({ id }) => id)).size, log.events.length);
+});
+
+test("deletes only the confirmed workflow revision and keeps its history", async (t) => {
+  const f = fixture(t);
+  const previous = f.workflow;
+  const other = { ...previous, id: "other", title: "Other workflow" };
+  f.store.saveDefinition(previous, null);
+  f.store.saveDefinition(other, null);
+  const run = await f.start({ stepId: "end" });
+  assert.equal(deleteWorkflow.input.safeParse({ previous }).success, false);
+  assert.equal(deleteWorkflow.input.safeParse({ previous, confirmed: false }).success, false);
+  assert.equal(deleteWorkflow.input.safeParse({ previous, confirmed: true }).success, true);
+  const current = f.store.saveDefinition({ ...previous, title: "Renamed" }, previous);
+  assert.throws(() => f.store.deleteDefinition(previous), /changed in another editor/);
+  assert.deepEqual(f.store.deleteDefinition(current), { id: previous.id });
+  const reopened = new Store(f.directory);
+  assert.deepEqual(reopened.definitions(() => []), [other]);
+  assert.equal(reopened.historyLog(previous.id, agentId, run.id).status, "completed");
 });
 
 test("validates OpenAPI input schemas and keeps JSON values through execution and history", async (t) => {

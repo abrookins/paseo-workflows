@@ -17,6 +17,11 @@ export const saveWorkflow = defineRpc({
   input: z.object({ workflow: workflowSchema, previous: workflowSchema.nullable() }),
   output: workflowSchema,
 });
+export const deleteWorkflow = defineRpc({
+  name: "workflows.delete",
+  input: z.object({ previous: workflowSchema, confirmed: z.literal(true) }),
+  output: z.object({ id: z.string() }),
+});
 export const startWorkflow = defineRpc({
   name: "runs.start", input: runOptionsSchema, output: runSummarySchema,
 });

@@ -2,7 +2,7 @@ import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { answerCheckpoint, getRun, getRunLog, listRunHistory, listWorkflows, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, listRunHistory, listWorkflows, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
 import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring";
 import { runOptionsSchema, runSummarySchema, type RunOptions } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
@@ -91,6 +91,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(saveWorkflow, async ({ workflow, previous }) => {
     await definitions();
     return store.saveDefinition(workflow, previous);
+  });
+  server.handle(deleteWorkflow, async ({ previous }) => {
+    await definitions();
+    return store.deleteDefinition(previous);
   });
   server.handle(getRun, ({ agentId }) => {
     const run = runner.get(agentId);

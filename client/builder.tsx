@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { z } from "zod";
-import { answerCheckpoint, getRun, getRunLog, listRunHistory, listWorkflows, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, listRunHistory, listWorkflows, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
 import { runOptionsSchema } from "../shared/run";
 import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
 import { editorHtml } from "./editor.generated";
@@ -13,6 +13,7 @@ export const builderParams = z.object({ workflowId: z.string().optional(), agent
 const incoming = z.discriminatedUnion("type", [
   z.object({ type: z.literal("workflow.ready") }),
   z.object({ type: z.literal("workflow.save"), workflow: workflowSchema }),
+  z.object({ type: z.literal("workflow.delete"), confirmed: z.literal(true) }),
   z.object({ type: z.literal("run.agents") }),
   z.object({ type: z.literal("run.get"), agentId: z.string().max(128) }),
   z.object({ type: z.literal("run.start"), options: runOptionsSchema }),
@@ -52,6 +53,7 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent }:
   const client = usePaseo();
   const queryClient = useQueryClient();
   const save = useRpc(saveWorkflow);
+  const remove = useRpc(deleteWorkflow);
   const run = useRpc(startWorkflow);
   const lookup = useRpc(getRun);
   const stop = useRpc(stopRun);
@@ -66,7 +68,8 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent }:
     return { workflow: existing ?? createWorkflow(id, "Untitled workflow"), isNew: !existing };
   });
   const baseline = useRef(initial.isNew ? null : initial.workflow);
-  const saving = useRef(false);
+  const writing = useRef(false);
+  const deleted = useRef(false);
 
   return <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
     {error !== "" && <Text accessibilityRole="alert" style={{ padding: 12, color: theme.colors.foreground }}>{error}</Text>}
@@ -77,20 +80,39 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent }:
         const { data } = incoming.safeParse(value);
         if (!data) return;
         if (data.type === "workflow.ready") {
+          if (deleted.current) {
+            frame.current?.postMessage({ type: "workflow.deleted", ok: true });
+            return;
+          }
           frame.current?.postMessage({ type: "workflow.load", workflow: baseline.current ?? initial.workflow, isNew: !baseline.current, preferredAgent });
           return;
         }
         if (data.type === "workflow.save") {
-          if (saving.current || data.workflow.id !== initial.workflow.id) return;
-          saving.current = true;
+          if (writing.current || deleted.current || data.workflow.id !== initial.workflow.id) return;
+          writing.current = true;
           try {
             baseline.current = await save({ workflow: data.workflow, previous: baseline.current });
-            frame.current?.postMessage({ type: "workflow.saved", ok: true });
+            frame.current?.postMessage({ type: "workflow.saved", ok: true, title: baseline.current.title });
             void queryClient.invalidateQueries({ queryKey: ["workflows"] });
           } catch (failure) {
             frame.current?.postMessage({ type: "workflow.saved", ok: false, error: errorText(failure) });
           } finally {
-            saving.current = false;
+            writing.current = false;
+          }
+          return;
+        }
+        if (data.type === "workflow.delete") {
+          if (writing.current || !baseline.current || deleted.current) return;
+          writing.current = true;
+          try {
+            await remove({ previous: baseline.current, confirmed: data.confirmed });
+            deleted.current = true;
+            frame.current?.postMessage({ type: "workflow.deleted", ok: true });
+            void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+          } catch (failure) {
+            frame.current?.postMessage({ type: "workflow.deleted", ok: false, error: errorText(failure) });
+          } finally {
+            writing.current = false;
           }
           return;
         }

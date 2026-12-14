@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@xyflow/react/dist/style.css";
 import "./style.css";
@@ -21,7 +21,10 @@ function App() {
   const [save, setSave] = useState<"ready" | "dirty" | "saving" | "saved" | "error">("ready");
   const [notice, setNotice] = useState("");
   const [ready, setReady] = useState(!embedded);
-  const [savedDefinition, setSavedDefinition] = useState(!embedded);
+  const [savedTitle, setSavedTitle] = useState<string | null>(embedded ? null : workflow.title);
+  const [deletion, setDeletion] = useState<"idle" | "pending" | "done">("idle");
+  const [deleteError, setDeleteError] = useState("");
+  const deleteDialog = useRef<HTMLDialogElement>(null);
   const [preferredAgent, setPreferredAgent] = useState<string>();
   const [arrangement, setArrangement] = useState(0);
   const [schemaDraft, setSchemaDraft] = useState<{ text: string; error?: string }>();
@@ -41,14 +44,18 @@ function App() {
             setPreferredAgent(event.data.preferredAgent);
             setMode("run");
           }
-          setSavedDefinition(!event.data.isNew);
+          setSavedTitle(event.data.isNew ? null : parsed.data.title);
           setReady(true);
         }
       }
       if (event.data?.type === "workflow.saved") {
         setSave((state) => state === "saving" ? (event.data.ok ? "saved" : "error") : state);
-        if (event.data.ok) setSavedDefinition(true);
+        if (event.data.ok) setSavedTitle((title) => event.data.title ?? title ?? "Untitled workflow");
         setNotice(event.data.ok ? "" : event.data.error || "Could not save this workflow.");
+      }
+      if (event.data?.type === "workflow.deleted") {
+        setDeletion(event.data.ok ? "done" : "idle");
+        setDeleteError(event.data.ok ? "" : event.data.error || "Could not delete this workflow.");
       }
     }
     window.addEventListener("message", receive);
@@ -149,6 +156,10 @@ function App() {
     setNotice("");
   }
 
+  if (deletion === "done") return <main className="builder" aria-label="Workflow builder">
+    <div className="loading" role="status">Workflow deleted. Run history was kept.</div>
+  </main>;
+
   return <main className="builder" aria-label="Workflow builder">
     <header className="masthead">
       <div className="heading">
@@ -169,8 +180,13 @@ function App() {
         <button className="button accent" type="button" disabled={!ready || save === "saving"} onClick={saveWorkflow}>Save workflow</button>
         {embedded && <button className="button" type="button" disabled={!ready}
           onClick={() => setMode(mode === "run" ? "step" : "run")}>Run</button>}
-        {embedded && <button className="button" type="button" disabled={!ready || !savedDefinition}
+        {embedded && <button className="button" type="button" disabled={!ready || savedTitle === null}
           aria-pressed={mode === "history"} onClick={() => setMode(mode === "history" ? "step" : "history")}>History</button>}
+        {mode === "settings" && embedded && savedTitle !== null && <button className="button danger" type="button"
+          disabled={save === "saving"} onClick={() => {
+            setDeleteError("");
+            deleteDialog.current?.showModal();
+          }}>Delete workflow</button>}
       </div>
     </header>
     {mode === "history" ? <HistoryPanel /> : <div className="workbench">
@@ -202,7 +218,7 @@ function App() {
         {mode === "preview"
           ? <Preview workflow={workflow} close={() => setMode("step")} />
           : mode === "run" ? <RunPanel workflow={workflow}
-            saved={savedDefinition && (save === "ready" || save === "saved")} preferredAgent={preferredAgent} close={() => setMode("step")} />
+            saved={savedTitle !== null && (save === "ready" || save === "saved")} preferredAgent={preferredAgent} close={() => setMode("step")} />
           : <Inspector workflow={workflow} step={mode === "step" ? workflow.steps.find(({ id }) => id === selected) : undefined}
             update={(step) => changeStep(step.id, () => step)}
             connect={connect}
@@ -215,6 +231,22 @@ function App() {
             close={() => setMode("closed")} />}
       </aside>}
     </div>}
+    <dialog ref={deleteDialog} className="confirmation" aria-labelledby="delete-heading" onCancel={(event) => {
+      if (deletion === "pending") event.preventDefault();
+    }}>
+      <h2 id="delete-heading">Delete {savedTitle}?</h2>
+      <p>The saved workflow will be removed. Run history will stay on disk.</p>
+      {(save === "dirty" || save === "error") && <p>Unsaved edits will be discarded.</p>}
+      {deleteError && <p className="run-error" role="alert">{deleteError}</p>}
+      <div className="outcome-buttons">
+        <button className="button" type="button" disabled={deletion === "pending"} onClick={() => deleteDialog.current?.close()}>Cancel</button>
+        <button className="button danger" type="button" disabled={deletion === "pending"} onClick={() => {
+          setDeleteError("");
+          setDeletion("pending");
+          window.parent.postMessage({ type: "workflow.delete", confirmed: true }, "*");
+        }}>{deletion === "pending" ? "Deleting…" : "Delete workflow"}</button>
+      </div>
+    </dialog>
     {notice && <div className="toast" role="alert">{notice}<button className="icon-button" aria-label="Dismiss message" onClick={() => setNotice("")}>×</button></div>}
   </main>;
 }
