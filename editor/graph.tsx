@@ -1,13 +1,13 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useState } from "react";
 import {
   Background, BaseEdge, Controls, Handle, MarkerType, Position, ReactFlow,
-  getSmoothStepPath, useReactFlow, type Edge, type EdgeProps, type Node, type NodeProps,
+  getSmoothStepPath, useNodesStore, useReactFlow, type Edge, type EdgeProps, type Node, type NodeProps,
   type OnConnect, type OnDelete, type OnEdgesChange, type OnNodesChange,
 } from "@xyflow/react";
 import { loopRoutes, removeStep, routes, setRoute, stepTypes, type Step, type Workflow } from "../shared/workflow";
 
 type WorkflowNode = Node<{ step: Step; retryCount: number }, "workflow">;
-type WorkflowEdge = Edge<{ loop: boolean; lane: number }, "route">;
+type WorkflowEdge = Edge<{ loop: boolean; lane: number; output: number }, "route">;
 
 const WorkflowNodeCard = memo(function WorkflowNodeCard({ data: { step, retryCount }, selected }: NodeProps<WorkflowNode>) {
   const type = stepTypes[step.kind];
@@ -39,27 +39,53 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({ data: { step, retryCou
 
 function RouteEdge(props: EdgeProps<WorkflowEdge>) {
   const { id, source, target, sourceX, sourceY, targetX, targetY, data, markerEnd, label, selected, style } = props;
-  const { getNodesBounds } = useReactFlow();
-  const [path, x, y] = data?.loop ? (() => {
-    // ponytail: route below the endpoints. Use obstacle routing if dense graphs need it.
-    const bounds = getNodesBounds([source, target]);
-    const bottom = Math.max(bounds.y + bounds.height, sourceY, targetY) + 36 + data.lane * 18;
-    const out = sourceX + 24;
-    const into = targetX - 24;
-    const path = `M ${sourceX} ${sourceY} H ${out} V ${bottom} H ${into} V ${targetY + 24} Q ${into} ${targetY + 12} ${targetX} ${targetY}`;
-    return [path, (out + into) / 2, bottom] as const;
-  })() : getSmoothStepPath({ ...props, borderRadius: 14, offset: 24 });
-  return <BaseEdge id={id} path={path} markerEnd={markerEnd} interactionWidth={24}
-    style={{ ...style, stroke: selected ? "#a9e8cf" : style?.stroke, strokeWidth: selected ? 3 : 1.8, strokeLinejoin: "round" }}
-    label={label} labelX={x} labelY={y} labelBgPadding={[7, 4]} labelBgBorderRadius={5}
-    labelBgStyle={{ fill: selected ? "#304b43" : "#1b222b", stroke: style?.stroke }}
-    labelStyle={{ fill: "#e8edf3", fontSize: 11, fontWeight: 650 }} />;
+  const gap = targetX - sourceX;
+  const midpoint = (sourceX + targetX) / 2;
+  const laneY = useNodesStore(({ nodeLookup }) => {
+    let top = Math.min(sourceY, targetY);
+    let bottom = Math.max(sourceY, targetY);
+    let obstructed = false;
+    for (const node of nodeLookup.values()) {
+      const { x, y } = node.internals.positionAbsolute;
+      const right = x + (node.measured.width ?? 0);
+      const base = y + (node.measured.height ?? 0);
+      const endpoint = node.id === source || node.id === target;
+      if (!endpoint && (right < Math.min(sourceX, targetX) || x > Math.max(sourceX, targetX))) continue;
+      top = Math.min(top, y);
+      bottom = Math.max(bottom, base);
+      if (endpoint || gap < 1) continue;
+      const crossesSource = x < midpoint && y - 8 < sourceY && base + 8 > sourceY;
+      const crossesTarget = right > midpoint && y - 8 < targetY && base + 8 > targetY;
+      const crossesElbow = x < midpoint && right > midpoint && y - 8 < Math.max(sourceY, targetY) && base + 8 > Math.min(sourceY, targetY);
+      obstructed ||= crossesSource || crossesTarget || crossesElbow;
+    }
+    const clearance = 30 + (data?.lane ?? 0) * 26;
+    if (data?.loop) return bottom + clearance;
+    return obstructed ? top - clearance : null;
+  });
+  // ponytail: use the space beside each port. Switch to obstacle routing if steps are packed without side clearance.
+  const out = sourceX + (data?.loop ? 18 : Math.min(gap / 3, 9 + (data?.output ?? 0) * 8));
+  const into = targetX - (data?.loop ? 18 : Math.min(gap / 3, 9));
+  const [path, x, y] = laneY === null
+    ? getSmoothStepPath({ ...props, borderRadius: 12, offset: gap > 0 ? Math.min(20, gap / 3) : 24 })
+    : [`M ${sourceX} ${sourceY} H ${out} V ${laneY} H ${into} V ${targetY} H ${targetX}`, (out + into) / 2, laneY];
+  const name = typeof label === "string" ? label : "";
+  const maxChars = laneY === null && gap > 0 ? Math.max(5, Math.floor((gap + 10) / 6.5)) : 36;
+  const display = name.length > maxChars ? `${name.slice(0, maxChars - 1)}…` : name;
+  return <g>
+    {name !== display && <title>{name}</title>}
+    <BaseEdge id={id} path={path} markerEnd={markerEnd} interactionWidth={24}
+      style={{ ...style, stroke: selected ? "#a9e8cf" : style?.stroke, strokeWidth: selected ? 3 : 1.8, strokeLinejoin: "round" }}
+      label={display} labelX={x} labelY={laneY === null && gap > 0 ? y - 12 : y} labelBgPadding={[7, 4]} labelBgBorderRadius={5}
+      labelBgStyle={{ fill: selected ? "#304b43" : "#1b222b", stroke: style?.stroke }}
+      labelStyle={{ fill: "#e8edf3", fontSize: 11, fontWeight: 650 }} />
+  </g>;
 }
 
 const nodeTypes = { workflow: WorkflowNodeCard };
 const edgeTypes = { route: RouteEdge };
 const edgeColors: Record<string, string> = { pass: "#70cba5", fail: "#dc9c64", retry: "#b89bec", next: "#778697" };
-const fitOptions = { padding: "9%" as const, maxZoom: 1.22 };
+const fitOptions = { padding: { x: "9%", y: "22%" } as const, maxZoom: 1.22 };
 const ariaLabels = { "controls.fitView.ariaLabel": "Fit workflow" };
 const deleteKeys = ["Backspace", "Delete"];
 
@@ -99,18 +125,26 @@ export function Graph({ workflow, selected, select, edit, connect }: {
   const edges = useMemo<WorkflowEdge[]>(() => {
     const loops = loopRoutes(workflow);
     const byId = new Map(workflow.steps.map((step) => [step.id, step]));
-    return workflow.steps.flatMap((step) => routes(step).flatMap((route, index) => {
-      if (!route.target) return [];
+    const laneEnds: number[] = [];
+    const ordered = [...workflow.steps].sort((a, b) => a.position.x - b.position.x);
+    return ordered.flatMap((step) => routes(step).flatMap((route, index) => {
+      const target = route.target && byId.get(route.target);
+      if (!target) return [];
       const id = `${step.id}/${route.id}`;
       const loop = loops.has(id);
       const kind = step.kind === "retry" ? "retry" : route.id;
       const color = edgeColors[kind] ?? edgeColors.next;
-      const name = route.label.length > 18 ? `${route.label.slice(0, 17)}…` : route.label;
-      const label = loop ? [name, "Loop"].filter(Boolean).join(" · ") : name;
+      const label = loop ? [route.label, "Loop"].filter(Boolean).join(" · ") : route.label;
+      let lane = index;
+      if (!loop && target.position.x > step.position.x) {
+        lane = laneEnds.findIndex((end) => end <= step.position.x);
+        if (lane < 0) lane = laneEnds.length;
+        laneEnds[lane] = target.position.x;
+      }
       return [{
-        id, source: step.id, sourceHandle: route.id, target: route.target, targetHandle: "in", type: "route",
-        label, data: { loop, lane: index }, selected: id === selectedEdge,
-        ariaLabel: `${route.label || "Connection"}${loop ? " loop" : ""}. ${step.title || step.id} to ${byId.get(route.target)?.title || route.target}`,
+        id, source: step.id, sourceHandle: route.id, target: target.id, targetHandle: "in", type: "route",
+        label, data: { loop, lane, output: index }, selected: id === selectedEdge,
+        ariaLabel: `${route.label || "Connection"}${loop ? " loop" : ""}. ${step.title || step.id} to ${target.title || target.id}`,
         markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color },
         style: { stroke: color, strokeDasharray: loop ? "6 5" : undefined },
       }];

@@ -1,6 +1,61 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { createWorkflow, stepTypes } from "../shared/workflow.ts";
+
+test("keeps shortcut branches and retry returns clear of cards", { timeout: 25000 }, async (t) => {
+  const workflow = createWorkflow("branch-layout", "Branch layout");
+  const decision = workflow.steps.find(({ id }) => id === "decision");
+  decision.outcomes[0].target = "publish";
+  decision.outcomes.push(
+    { id: "empty", label: "No feedback", target: "end" },
+    { id: "blocked", label: "User input needed", target: "end" },
+  );
+  workflow.steps.find(({ id }) => id === "end").position = { x: 1050, y: 0 };
+  workflow.steps.find(({ id }) => id === "retry").position = { x: 490, y: 225 };
+  workflow.steps.push({
+    ...stepTypes.agent.create({ id: "publish", title: "Publish approved changes", position: { x: 770, y: 0 } }),
+    next: "end",
+  });
+
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  for (const width of [1600, 900]) {
+    const page = await browser.newPage({ viewport: { width, height: 650 } });
+    await page.addInitScript((definition) => {
+      localStorage.setItem("paseo-workflows-preview", JSON.stringify([definition]));
+    }, workflow);
+    await page.goto(new URL("../preview/index.html", import.meta.url).href);
+    await page.getByTestId("rf__edge-decision/blocked").locator("text").waitFor();
+    await page.getByRole("button", { name: "Fit workflow" }).click();
+    const layout = await page.evaluate(() => {
+      const cards = [...document.querySelectorAll(".step-card")].map((card) => card.getBoundingClientRect());
+      const pathsThroughCards = [...document.querySelectorAll(".react-flow__edge-path")].flatMap((path) => {
+        const length = path.getTotalLength();
+        const transform = path.getScreenCTM();
+        for (let distance = 0; distance < length; distance += 2) {
+          const { x, y } = path.getPointAtLength(distance).matrixTransform(transform);
+          if (cards.some((card) => x > card.left + 1 && x < card.right - 1 && y > card.top + 1 && y < card.bottom - 1)) {
+            return [path.id];
+          }
+        }
+        return [];
+      });
+      const label = (id) => document.querySelector(`[data-testid="rf__edge-${id}"] text`).getBoundingClientRect();
+      const shortcut = label("decision/empty");
+      const blocked = label("decision/blocked");
+      const retry = label("retry/next");
+      const pane = document.querySelector(".react-flow").getBoundingClientRect();
+      return {
+        pathsThroughCards,
+        separateShortcuts: shortcut.bottom < blocked.top || blocked.bottom < shortcut.top,
+        labelsVisible: [shortcut, blocked, retry].every((rect) => rect.top >= pane.top && rect.bottom <= pane.bottom),
+      };
+    });
+    assert.deepEqual(layout, { pathsThroughCards: [], separateShortcuts: true, labelsVisible: true }, `Viewport width ${width}`);
+    await page.close();
+  }
+});
 
 test("pans, moves and wires steps, and deletes selections on the canvas", { timeout: 25000 }, async (t) => {
   const browser = await chromium.launch({ channel: "chrome" });
