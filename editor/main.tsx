@@ -19,10 +19,14 @@ function App() {
   const [list, setList] = useState<Workflow[]>(loadStandalone);
   const [selected, setSelected] = useState<string | null>("decision");
   const [mode, setMode] = useState<"step" | "settings" | "preview" | "run" | "history" | "versions" | "closed">("step");
-  const [save, setSave] = useState<"ready" | "dirty" | "saving" | "saved" | "error">("ready");
   const [restoring, setRestoring] = useState(false);
+  const [save, setSave] = useState<"ready" | "dirty" | "saved" | "error">("ready");
+  const [saving, setSaving] = useState(false);
+  const editRevision = useRef(0);
+  const saveRevision = useRef(0);
   const [notice, setNotice] = useState("");
   const [ready, setReady] = useState(!embedded);
+  const [closeWarning, setCloseWarning] = useState(false);
   const [savedTitle, setSavedTitle] = useState<string | null>(embedded ? null : workflow.title);
   const [deletion, setDeletion] = useState<"idle" | "pending" | "done">("idle");
   const [deleteError, setDeleteError] = useState("");
@@ -47,11 +51,13 @@ function App() {
             setMode("run");
           }
           setSavedTitle(event.data.isNew ? null : parsed.data.title);
+          setCloseWarning(event.data.closeWarning === true);
           setReady(true);
         }
       }
       if (event.data?.type === "workflow.saved") {
-        setSave((state) => state === "saving" ? (event.data.ok ? "saved" : "error") : state);
+        setSaving(false);
+        if (editRevision.current === saveRevision.current) setSave(event.data.ok ? "saved" : "error");
         if (event.data.ok) setSavedTitle((title) => event.data.title ?? title ?? "Untitled workflow");
         setNotice(event.data.ok ? "" : event.data.error || "Could not save this workflow.");
       }
@@ -81,11 +87,30 @@ function App() {
     return () => window.removeEventListener("message", receive);
   }, []);
 
-  const change = useCallback((edit: (previous: Workflow) => Workflow) => {
-    setWorkflow(edit);
+  const unsaved = deletion !== "done" && (save === "dirty" || save === "error");
+  useEffect(() => {
+    if (embedded) {
+      if (ready) window.parent.postMessage({ type: "workflow.modified", modified: unsaved }, "*");
+      return;
+    }
+    if (!unsaved) return;
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [ready, unsaved]);
+
+  const markDirty = useCallback(() => {
+    editRevision.current++;
     setSave("dirty");
     setNotice("");
   }, []);
+  const change = useCallback((edit: (previous: Workflow) => Workflow) => {
+    setWorkflow(edit);
+    markDirty();
+  }, [markDirty]);
   const changeStep = useCallback((id: string, edit: (step: Step) => Step) =>
     change((current) => ({ ...current, steps: current.steps.map((step) => step.id === id ? edit(step) : step) })), [change]);
   const connect = useCallback((id: string, route: string, target: string | null) =>
@@ -132,7 +157,8 @@ function App() {
       return;
     }
     if (embedded) {
-      setSave("saving");
+      saveRevision.current = editRevision.current;
+      setSaving(true);
       window.parent.postMessage({ type: "workflow.save", workflow: result.data }, "*");
       return;
     }
@@ -157,13 +183,12 @@ function App() {
       change((current) => ({ ...current, inputSchema: parsed?.data }));
     } catch (error) {
       setSchemaDraft({ text, error: error instanceof SyntaxError ? "Enter a valid JSON schema." : (error as Error).message });
-      setSave("dirty");
-      setNotice("");
+      markDirty();
     }
   }
 
   function openStandalone(id: string) {
-    if ((save === "dirty" || save === "error") && !window.confirm("Open another workflow and discard unsaved edits?")) return;
+    if (unsaved && !window.confirm("Open another workflow and discard unsaved edits?")) return;
     const next = id === "new" ? createWorkflow(newId(), "Untitled workflow") : list.find((entry) => entry.id === id);
     if (!next) return;
     setWorkflow(next);
@@ -190,8 +215,8 @@ function App() {
       <div className="heading">
         <span className="brand" aria-hidden>⤨</span>
         <div className="title-block"><span className="eyebrow">WORKFLOWS</span><h1>{workflow.title || "Untitled workflow"}</h1></div>
-        {save !== "ready" && <span className={`save-state ${save}`} role="status">{({
-          dirty: "Unsaved", saving: "Saving…", saved: "Saved", error: "Save failed",
+        {(saving || save !== "ready") && <span className={`save-state ${save}`} role="status">{saving ? "Saving…" : ({
+          ready: "", dirty: "Unsaved", saved: "Saved", error: "Save failed",
         })[save]}</span>}
       </div>
       <div className="header-actions">
@@ -202,21 +227,22 @@ function App() {
         </select>}
         <button className="button" type="button" disabled={!ready || restoring}
           onClick={() => setMode(mode === "preview" ? "step" : "preview")}><span aria-hidden>▷</span> Preview</button>
-        <button className="button accent" type="button" disabled={!ready || save === "saving" || mode === "versions"} onClick={saveWorkflow}>Save workflow</button>
+        <button className="button accent" type="button" disabled={!ready || saving || mode === "versions"} onClick={saveWorkflow}>Save workflow</button>
         {embedded && <button className="button" type="button" disabled={!ready || restoring}
           onClick={() => setMode(mode === "run" ? "step" : "run")}>Run</button>}
         {embedded && <button className="button" type="button" disabled={!ready || savedTitle === null || restoring}
           aria-pressed={mode === "history"} onClick={() => setMode(mode === "history" ? "step" : "history")}>History</button>}
-        {embedded && <button className="button" type="button" disabled={!ready || savedTitle === null || save === "saving" || restoring}
+        {embedded && <button className="button" type="button" disabled={!ready || savedTitle === null || saving || restoring}
           aria-pressed={mode === "versions"} onClick={() => setMode(mode === "versions" ? "step" : "versions")}>Versions</button>}
         {mode === "settings" && embedded && savedTitle !== null && <button className="button danger" type="button"
-          disabled={save === "saving"} onClick={() => {
+          disabled={saving} onClick={() => {
             setDeleteError("");
             deleteDialog.current?.showModal();
           }}>Delete workflow</button>}
       </div>
     </header>
-    {mode === "versions" ? <VersionsPanel restoring={restoring} unsaved={save === "dirty" || save === "error"}
+    {embedded && unsaved && !closeWarning && <p className="unsaved-notice" role="status">Save this workflow before closing to keep your edits.</p>}
+    {mode === "versions" ? <VersionsPanel restoring={restoring} unsaved={unsaved}
       restore={(version, revision) => {
         setRestoring(true);
         setNotice("");
@@ -246,7 +272,7 @@ function App() {
         {mode === "preview"
           ? <Preview workflow={workflow} close={() => setMode("step")} />
           : mode === "run" ? <RunPanel workflow={workflow}
-            saved={savedTitle !== null && (save === "ready" || save === "saved")} preferredAgent={preferredAgent} close={() => setMode("step")} />
+            saved={savedTitle !== null && !unsaved && !saving} preferredAgent={preferredAgent} close={() => setMode("step")} />
           : <Inspector workflow={workflow} step={mode === "step" ? workflow.steps.find(({ id }) => id === selected) : undefined}
             update={(step) => changeStep(step.id, () => step)}
             connect={connect}
@@ -264,7 +290,7 @@ function App() {
     }}>
       <h2 id="delete-heading">Delete {savedTitle}?</h2>
       <p>The saved workflow will be removed. Run history will stay on disk.</p>
-      {(save === "dirty" || save === "error") && <p>Unsaved edits will be discarded.</p>}
+      {unsaved && <p>Unsaved edits will be discarded.</p>}
       {deleteError && <p className="run-error" role="alert">{deleteError}</p>}
       <div className="outcome-buttons">
         <button className="button" type="button" disabled={deletion === "pending"} onClick={() => deleteDialog.current?.close()}>Cancel</button>

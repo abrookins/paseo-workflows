@@ -132,7 +132,7 @@ test("edits an OpenAPI input schema and sends typed values from the start form",
   assert.deepEqual(await page.evaluate(() => window.started.inputs), { pr: 2923, publish: false, paths: ["src", "tests"] });
 });
 
-test("asks before sending a delete request", { timeout: 15000 }, async (t) => {
+test("keeps unsaved edits marked during a save and asks before deleting", { timeout: 15000 }, async (t) => {
   const workflow = createWorkflow("delete-example", "Example workflow");
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());
@@ -142,6 +142,10 @@ test("asks before sending a delete request", { timeout: 15000 }, async (t) => {
     <script>
       window.addEventListener("message", ({ data, source }) => {
         if (data.type === "workflow.ready") source.postMessage({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} }, "*");
+        if (data.type === "workflow.modified") window.modified = data.modified;
+        if (data.type === "workflow.save") {
+          window.finishSaving = () => source.postMessage({ type: "workflow.saved", ok: true, title: data.workflow.title }, "*");
+        }
         if (data.type === "workflow.delete") {
           window.deleteRequest = data;
           source.postMessage({ type: "workflow.deleted", ok: true }, "*");
@@ -155,9 +159,21 @@ test("asks before sending a delete request", { timeout: 15000 }, async (t) => {
   await page.goto("https://workflow.test/");
   const frame = page.frameLocator("#builder");
   await frame.getByRole("button", { name: "Workflow settings" }).click();
+  const name = frame.getByRole("textbox", { name: "Name", exact: true });
+  await name.fill("First edit");
+  await page.waitForFunction(() => window.modified === true);
+  await frame.getByText("Save this workflow before closing to keep your edits.").waitFor();
+  await frame.getByRole("button", { name: "Save workflow", exact: true }).click();
+  await page.waitForFunction(() => typeof window.finishSaving === "function");
+  await name.fill("Newer edit");
+  await page.evaluate(() => window.finishSaving());
+  await frame.getByText("Unsaved", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.modified), true);
+
   const remove = frame.getByRole("button", { name: "Delete workflow", exact: true });
   await remove.click();
-  const confirmation = frame.getByRole("dialog", { name: "Delete Example workflow?" });
+  const confirmation = frame.getByRole("dialog", { name: "Delete First edit?" });
+  await confirmation.getByText("Unsaved edits will be discarded.").waitFor();
   await confirmation.getByRole("button", { name: "Cancel" }).click();
   await confirmation.waitFor({ state: "hidden" });
   assert.equal(await page.evaluate(() => window.deleteRequest), undefined);
@@ -165,6 +181,7 @@ test("asks before sending a delete request", { timeout: 15000 }, async (t) => {
   await confirmation.getByRole("button", { name: "Delete workflow" }).click();
   await frame.getByRole("status").getByText("Workflow deleted. Run history was kept.").waitFor();
   assert.deepEqual(await page.evaluate(() => window.deleteRequest), { type: "workflow.delete", confirmed: true });
+  await page.waitForFunction(() => window.modified === false);
 });
 
 test("previews a past version and confirms restore before replacing unsaved edits", { timeout: 15000 }, async (t) => {
@@ -285,7 +302,10 @@ test("arranges the graph and previews a checkpoint without running an agent", { 
   await page.goto(new URL("../preview/index.html", import.meta.url).href);
   await page.getByRole("button", { name: "Arrange", exact: true }).click();
   await page.getByText("Unsaved", { exact: true }).waitFor();
+  const canClose = () => page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+  assert.equal(await canClose(), false);
   await page.getByRole("button", { name: "Save workflow", exact: true }).click();
+  assert.equal(await canClose(), true);
   const positions = await page.evaluate(() => JSON.parse(localStorage.getItem("paseo-workflows-preview"))[0].steps.map(({ position }) => position));
   assert.equal(new Set(positions.map(JSON.stringify)).size, workflow.steps.length);
   await page.getByRole("button", { name: "Preview", exact: true }).click();

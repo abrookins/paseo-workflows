@@ -37,6 +37,7 @@ h1 { margin-top: 4px; font-size: 23px; font-weight: 680; letter-spacing: -0.04em
 .save-state { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .save-state.saved { color: var(--accent); }
 .save-state.error { color: #f5a4a4; }
+.unsaved-notice { flex: 0 0 auto; padding: 7px 24px; color: #f1cf95; background: #302a21; font-size: 12px; }
 .button {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 35px; padding: 0 12px;
   background: #232b35; border: 1px solid #394450; border-radius: 8px; color: #e4ebf3;
