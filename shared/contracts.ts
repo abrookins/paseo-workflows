@@ -2,6 +2,7 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { checkpointReplySchema, historyLogSchema, historyPageSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
 import { workflowSchema } from "./workflow.ts";
+import { versionNumber, workflowRevision, workflowVersionSchema, workflowVersionsSchema } from "./versions.ts";
 
 const agentInput = z.object({ agentId: z.string().min(1).max(128) });
 export const verifyCredentials = defineRpc({
@@ -21,6 +22,18 @@ export const deleteWorkflow = defineRpc({
   name: "workflows.delete",
   input: z.object({ previous: workflowSchema, confirmed: z.literal(true) }),
   output: z.object({ id: z.string() }),
+});
+const versionTarget = z.object({ workflowId: z.string().min(1).max(100) });
+export const listWorkflowVersions = defineRpc({
+  name: "versions.list", input: versionTarget, output: workflowVersionsSchema,
+});
+export const getWorkflowVersion = defineRpc({
+  name: "versions.get", input: versionTarget.extend({ version: versionNumber }), output: workflowVersionSchema,
+});
+export const restoreWorkflowVersion = defineRpc({
+  name: "versions.restore",
+  input: getWorkflowVersion.input.extend({ revision: workflowRevision, confirmed: z.literal(true) }),
+  output: workflowSchema,
 });
 export const startWorkflow = defineRpc({
   name: "runs.start", input: runOptionsSchema, output: runSummarySchema,

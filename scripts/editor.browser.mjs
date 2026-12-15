@@ -167,6 +167,54 @@ test("asks before sending a delete request", { timeout: 15000 }, async (t) => {
   assert.deepEqual(await page.evaluate(() => window.deleteRequest), { type: "workflow.delete", confirmed: true });
 });
 
+test("previews a past version and confirms restore before replacing unsaved edits", { timeout: 15000 }, async (t) => {
+  const first = createWorkflow("versioned", "First title");
+  const current = { ...first, title: "Second title" };
+  const revision = "a".repeat(64);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1000, height: 900 } });
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:880px"></iframe>
+    <script>
+      const first = ${JSON.stringify(first)};
+      const current = ${JSON.stringify(current)};
+      const stamp = (version) => ({ version, savedAt: null });
+      window.addEventListener("message", ({ data, source }) => {
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.load", workflow: current });
+        if (data.type === "versions.list") reply({ type: "versions.listed", result: { revision: ${JSON.stringify(revision)},
+          versions: [{...stamp(2), title: current.title}, {...stamp(1), title: first.title}] } });
+        if (data.type === "versions.get") reply({ type: "versions.detail", version: data.version,
+          result: {...stamp(data.version), workflow: data.version === 1 ? first : current} });
+        if (data.type === "versions.restore") {
+          window.restoreRequest = data;
+          reply({ type: "versions.restored", workflow: first });
+        }
+      });
+    </script>
+  ` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  await frame.getByRole("button", { name: "Workflow settings" }).click();
+  await frame.getByRole("textbox", { name: "Name", exact: true }).fill("Draft title");
+  await frame.getByRole("button", { name: "Versions", exact: true }).click();
+  await frame.getByRole("button", { name: "Version 1", exact: true }).click();
+  await frame.getByRole("heading", { name: "Version 1 · First title" }).waitFor();
+  await frame.getByRole("button", { name: "Restore this version" }).click();
+  const confirmation = frame.getByRole("region", { name: "Confirm version restore" });
+  await confirmation.getByText(/Unsaved edits will be discarded/).waitFor();
+  await confirmation.getByRole("button", { name: "Cancel" }).click();
+  assert.equal(await page.evaluate(() => window.restoreRequest), undefined);
+  await frame.getByRole("button", { name: "Restore this version" }).click();
+  await confirmation.getByRole("button", { name: "Restore version", exact: true }).click();
+  await frame.getByRole("heading", { name: "First title", exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.restoreRequest), { type: "versions.restore", version: 1, revision, confirmed: true });
+});
+
 test("keeps shortcut branches and retry returns clear of cards", { timeout: 25000 }, async (t) => {
   const workflow = createWorkflow("branch-layout", "Branch layout");
   const decision = workflow.steps.find(({ id }) => id === "decision");

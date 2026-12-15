@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { z } from "zod";
-import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, listRunHistory, listWorkflows, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
 import { runOptionsSchema } from "../shared/run";
 import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
 import { editorHtml } from "./editor.generated";
@@ -14,6 +14,9 @@ const incoming = z.discriminatedUnion("type", [
   z.object({ type: z.literal("workflow.ready") }),
   z.object({ type: z.literal("workflow.save"), workflow: workflowSchema }),
   z.object({ type: z.literal("workflow.delete"), confirmed: z.literal(true) }),
+  z.object({ type: z.literal("versions.list") }),
+  getWorkflowVersion.input.omit({ workflowId: true }).extend({ type: z.literal("versions.get") }),
+  restoreWorkflowVersion.input.omit({ workflowId: true }).extend({ type: z.literal("versions.restore") }),
   z.object({ type: z.literal("run.agents") }),
   z.object({ type: z.literal("run.get"), agentId: z.string().max(128) }),
   z.object({ type: z.literal("run.start"), options: runOptionsSchema }),
@@ -54,6 +57,9 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent }:
   const queryClient = useQueryClient();
   const save = useRpc(saveWorkflow);
   const remove = useRpc(deleteWorkflow);
+  const listVersions = useRpc(listWorkflowVersions);
+  const readVersion = useRpc(getWorkflowVersion);
+  const restoreVersion = useRpc(restoreWorkflowVersion);
   const run = useRpc(startWorkflow);
   const lookup = useRpc(getRun);
   const stop = useRpc(stopRun);
@@ -111,6 +117,38 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent }:
             void queryClient.invalidateQueries({ queryKey: ["workflows"] });
           } catch (failure) {
             frame.current?.postMessage({ type: "workflow.deleted", ok: false, error: errorText(failure) });
+          } finally {
+            writing.current = false;
+          }
+          return;
+        }
+        if (data.type === "versions.list" || data.type === "versions.get") {
+          const reply = data.type === "versions.list" ? { type: "versions.listed" }
+            : { type: "versions.detail", version: data.version };
+          try {
+            if (!baseline.current || deleted.current) throw new Error("Save this workflow to view its versions.");
+            const workflowId = baseline.current.id;
+            const result = data.type === "versions.list" ? await listVersions({ workflowId })
+              : await readVersion({ workflowId, version: data.version });
+            frame.current?.postMessage({ ...reply, result });
+          } catch (failure) {
+            frame.current?.postMessage({ ...reply, error: errorText(failure) });
+          }
+          return;
+        }
+        if (data.type === "versions.restore") {
+          if (writing.current || !baseline.current || deleted.current) {
+            frame.current?.postMessage({ type: "versions.restored", error: "Wait until the current change finishes before restoring." });
+            return;
+          }
+          writing.current = true;
+          try {
+            const { version, revision, confirmed } = data;
+            baseline.current = await restoreVersion({ workflowId: baseline.current.id, version, revision, confirmed });
+            frame.current?.postMessage({ type: "versions.restored", workflow: baseline.current });
+            void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+          } catch (failure) {
+            frame.current?.postMessage({ type: "versions.restored", error: errorText(failure) });
           } finally {
             writing.current = false;
           }

@@ -4,10 +4,17 @@ import { join } from "node:path";
 import { z } from "zod";
 import { historyLogSchema, historyRunSchema, isRunning, storedRunSchema, type StoredRun } from "../shared/run.ts";
 import { workflowSchema, type Workflow } from "../shared/workflow.ts";
+import { workflowVersionSchema, type WorkflowVersion } from "../shared/versions.ts";
 import { historyInputValue, historyRedactor, historyValues } from "./evidence.ts";
 import { compileInputSchema } from "./inputs.ts";
 
 const definitionsSchema = z.array(workflowSchema).max(100);
+const catalogSchema = z.object({
+  format: z.literal(1),
+  workflows: definitionsSchema,
+  history: z.array(z.object({ id: z.string(), versions: z.array(workflowVersionSchema) })),
+});
+type Catalog = z.output<typeof catalogSchema>;
 
 export class Store {
   private readonly directory: string;
@@ -18,18 +25,45 @@ export class Store {
   }
 
   definitions(seed: () => Workflow[]) {
+    return this.catalog(seed).workflows;
+  }
+
+  private catalog(seed: () => Workflow[]): Catalog {
     const path = join(this.directory, "definitions.json");
     const stored = read(path);
-    if (stored !== undefined) return definitionsSchema.parse(stored);
-    const first = definitionsSchema.parse(seed());
-    write(path, first);
-    return first;
+    if (stored !== undefined && !Array.isArray(stored)) return catalogSchema.parse(stored);
+    const workflows = definitionsSchema.parse(stored ?? seed());
+    if (stored === undefined) write(path, workflows);
+    return { format: 1, workflows, history: [] };
   }
 
   definition(id: string) {
-    const workflow = this.definitions(() => []).find((entry) => entry.id === id);
+    const { workflow, revision, versions } = this.versionedDefinition(id);
+    return { workflow, revision, version: versions.at(-1)!.version };
+  }
+
+  private versionedDefinition(id: string) {
+    const catalog = this.catalog(() => []);
+    const workflow = catalog.workflows.find((entry) => entry.id === id);
     if (!workflow) throw new Error("No saved workflow has that ID.");
-    return { workflow, revision: digest(JSON.stringify(workflow)) };
+    const versions = versionsFor(catalog, id, workflow);
+    return { catalog, workflow, versions, revision: digest(JSON.stringify([versions.at(-1)!.version, workflow])) };
+  }
+
+  workflowVersions(id: string) {
+    const { revision, versions } = this.versionedDefinition(id);
+    return { revision, versions: [...versions].reverse().map(({ workflow, ...version }) => ({ ...version, title: workflow.title })) };
+  }
+
+  workflowVersion(id: string, version: number) {
+    return findVersion(this.versionedDefinition(id).versions, version);
+  }
+
+  restoreDefinition(id: string, version: number, revision: string) {
+    const current = this.versionedDefinition(id);
+    if (current.revision !== revision) throw new Error("This workflow changed. Refresh its versions before restoring.");
+    const snapshot = findVersion(current.versions, version);
+    return this.writeDefinition(current.catalog, snapshot.workflow, current.workflow, version);
   }
 
   updateDefinition(workflow: Workflow, revision: string) {
@@ -40,28 +74,40 @@ export class Store {
   }
 
   saveDefinition(workflow: Workflow, previous: Workflow | null) {
-    const workflows = this.definitions(() => []);
-    const current = workflows.find(({ id }) => id === workflow.id) ?? null;
+    return this.writeDefinition(this.catalog(() => []), workflow, previous);
+  }
+
+  private writeDefinition(catalog: Catalog, workflow: Workflow, previous: Workflow | null, restoredFrom?: number) {
+    const current = catalog.workflows.find(({ id }) => id === workflow.id) ?? null;
     if (JSON.stringify(current) !== JSON.stringify(previous)) {
       throw new Error("This workflow changed in another editor. Reopen it before saving.");
     }
     if (!workflow.title.trim()) throw new Error("Give the workflow a name.");
     compileInputSchema(workflow.inputSchema);
-    const next = current
-      ? workflows.map((entry) => entry.id === workflow.id ? workflow : entry)
-      : [...workflows, workflow];
-    write(join(this.directory, "definitions.json"), definitionsSchema.parse(next));
+    if (current && restoredFrom === undefined && JSON.stringify(current) === JSON.stringify(workflow)) return current;
+    const versions = versionsFor(catalog, workflow.id, current);
+    const snapshot = { version: (versions.at(-1)?.version ?? 0) + 1, savedAt: new Date().toISOString(), restoredFrom, workflow };
+    const workflows = current
+      ? catalog.workflows.map((entry) => entry.id === workflow.id ? workflow : entry)
+      : [...catalog.workflows, workflow];
+    this.writeCatalog(catalog, workflows, workflow.id, [...versions, snapshot]);
     return workflow;
   }
 
   deleteDefinition(previous: Workflow) {
-    const workflows = this.definitions(() => []);
-    const current = workflows.find(({ id }) => id === previous.id);
+    const catalog = this.catalog(() => []);
+    const current = catalog.workflows.find(({ id }) => id === previous.id);
     if (JSON.stringify(current) !== JSON.stringify(previous)) {
       throw new Error("This workflow changed in another editor. Reopen it before deleting.");
     }
-    write(join(this.directory, "definitions.json"), workflows.filter(({ id }) => id !== previous.id));
+    this.writeCatalog(catalog, catalog.workflows.filter(({ id }) => id !== previous.id), previous.id, versionsFor(catalog, previous.id, previous));
     return { id: previous.id };
+  }
+
+  private writeCatalog(catalog: Catalog, workflows: Workflow[], id: string, versions: WorkflowVersion[]) {
+    const history = [...catalog.history.filter((entry) => entry.id !== id), { id, versions }];
+    // ponytail: one atomic file keeps the current definition and its history in sync. Move to transactional storage if histories outgrow it.
+    write(join(this.directory, "definitions.json"), catalogSchema.parse({ ...catalog, workflows, history }));
   }
 
   get(agentId: string) {
@@ -130,6 +176,19 @@ export class Store {
   private archivePath(workflowId: string, runId: string) {
     return join(this.directory, `history-${digest(workflowId)}-${digest(runId)}.json`);
   }
+}
+
+function versionsFor(catalog: Catalog, id: string, current: Workflow | null): WorkflowVersion[] {
+  const versions = catalog.history.find((entry) => entry.id === id)?.versions ?? [];
+  const latest = versions.at(-1);
+  if (!current || JSON.stringify(latest?.workflow) === JSON.stringify(current)) return versions;
+  return [...versions, { version: (latest?.version ?? 0) + 1, savedAt: null, workflow: current }];
+}
+
+function findVersion(versions: WorkflowVersion[], version: number) {
+  const snapshot = versions.find((entry) => entry.version === version);
+  if (!snapshot) throw new Error("That workflow version does not exist.");
+  return snapshot;
 }
 
 function describeRun(run: StoredRun): z.output<typeof historyRunSchema> {

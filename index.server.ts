@@ -2,7 +2,7 @@ import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, listRunHistory, listWorkflows, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
 import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring";
 import { runOptionsSchema, runSummarySchema, type RunOptions } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
@@ -96,6 +96,18 @@ export default function contribute(server: PluginServerContext) {
     await definitions();
     return store.deleteDefinition(previous);
   });
+  server.handle(listWorkflowVersions, async ({ workflowId }) => {
+    await definitions();
+    return store.workflowVersions(workflowId);
+  });
+  server.handle(getWorkflowVersion, async ({ workflowId, version }) => {
+    await definitions();
+    return store.workflowVersion(workflowId, version);
+  });
+  server.handle(restoreWorkflowVersion, async ({ workflowId, version, revision }) => {
+    await definitions();
+    return store.restoreDefinition(workflowId, version, revision);
+  });
   server.handle(getRun, ({ agentId }) => {
     const run = runner.get(agentId);
     return run ? summarize(run) : null;
@@ -173,6 +185,25 @@ export default function contribute(server: PluginServerContext) {
       return { structuredContent: describe(workflow.id) };
     },
   });
+  const versions = defineAgentTool({
+    name: "workflows_versions",
+    description: "List a saved workflow's versions and current revision, or read one version's full definition by number.",
+    input: getWorkflowVersion.input.partial({ version: true }),
+    async execute({ workflowId, version }) {
+      await definitions();
+      return { structuredContent: version === undefined ? store.workflowVersions(workflowId) : store.workflowVersion(workflowId, version) };
+    },
+  });
+  const restore = defineAgentTool({
+    name: "workflows_restore",
+    description: "Save a past workflow version as a new current version. Read workflows_versions first. Set confirmed to true only after the user explicitly approves restoring the specified workflow and version.",
+    input: restoreWorkflowVersion.input,
+    async execute({ workflowId, version, revision }) {
+      await definitions();
+      store.restoreDefinition(workflowId, version, revision);
+      return { structuredContent: describe(workflowId) };
+    },
+  });
   const preview = defineAgentTool({
     name: "workflows_preview",
     description: "Preflight a draft or saved workflow without saving or running it. Use layout compact to preview rejoining branches in separate rows. Set primaryOutcome on a decision to choose its main route. Returns arranged steps, a Mermaid diagram, and optionally a simulation. Simulation sends no agent messages and calls no model.",
@@ -219,7 +250,7 @@ export default function contribute(server: PluginServerContext) {
   const remove = [
     server.addHook("agent.open.before", async ({ request }) =>
       request.purpose === "interactive" && !request.background
-        ? { ...request, tools: [...request.tools, list, get, create, update, preview, observe, status] } : undefined),
+        ? { ...request, tools: [...request.tools, list, get, create, update, versions, restore, preview, observe, status] } : undefined),
     server.addHook("agent.turn.before", async ({ agent, turnId }) => runner.turnStarted(agent.id, turnId)),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) =>
       runner.turnEnded(agent.id, turnId, outcome.kind, agentPort(paseo, agent.id))),

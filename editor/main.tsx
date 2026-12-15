@@ -9,6 +9,7 @@ import { HistoryPanel } from "./history-panel";
 import { Inspector } from "./inspector";
 import { Preview } from "./preview";
 import { RunPanel } from "./run-panel";
+import { VersionsPanel } from "./versions-panel";
 
 const embedded = window.parent !== window;
 const storageKey = "paseo-workflows-preview";
@@ -17,8 +18,9 @@ function App() {
   const [workflow, setWorkflow] = useState<Workflow>(() => loadStandalone()[0] ?? exampleWorkflow());
   const [list, setList] = useState<Workflow[]>(loadStandalone);
   const [selected, setSelected] = useState<string | null>("decision");
-  const [mode, setMode] = useState<"step" | "settings" | "preview" | "run" | "history" | "closed">("step");
+  const [mode, setMode] = useState<"step" | "settings" | "preview" | "run" | "history" | "versions" | "closed">("step");
   const [save, setSave] = useState<"ready" | "dirty" | "saving" | "saved" | "error">("ready");
+  const [restoring, setRestoring] = useState(false);
   const [notice, setNotice] = useState("");
   const [ready, setReady] = useState(!embedded);
   const [savedTitle, setSavedTitle] = useState<string | null>(embedded ? null : workflow.title);
@@ -56,6 +58,22 @@ function App() {
       if (event.data?.type === "workflow.deleted") {
         setDeletion(event.data.ok ? "done" : "idle");
         setDeleteError(event.data.ok ? "" : event.data.error || "Could not delete this workflow.");
+      }
+      if (event.data?.type === "versions.restored") {
+        setRestoring(false);
+        const parsed = workflowSchema.safeParse(event.data.workflow);
+        if (!parsed.success) {
+          setNotice(event.data.error || "Could not restore that version.");
+          return;
+        }
+        setWorkflow(parsed.data);
+        setSavedTitle(parsed.data.title);
+        setSchemaDraft(undefined);
+        setSelected(null);
+        setMode("closed");
+        setSave("saved");
+        setArrangement((value) => value + 1);
+        setNotice("");
       }
     }
     window.addEventListener("message", receive);
@@ -182,13 +200,15 @@ function App() {
           {list.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
           <option value="new">+ New workflow</option>
         </select>}
-        <button className="button" type="button" disabled={!ready}
+        <button className="button" type="button" disabled={!ready || restoring}
           onClick={() => setMode(mode === "preview" ? "step" : "preview")}><span aria-hidden>▷</span> Preview</button>
-        <button className="button accent" type="button" disabled={!ready || save === "saving"} onClick={saveWorkflow}>Save workflow</button>
-        {embedded && <button className="button" type="button" disabled={!ready}
+        <button className="button accent" type="button" disabled={!ready || save === "saving" || mode === "versions"} onClick={saveWorkflow}>Save workflow</button>
+        {embedded && <button className="button" type="button" disabled={!ready || restoring}
           onClick={() => setMode(mode === "run" ? "step" : "run")}>Run</button>}
-        {embedded && <button className="button" type="button" disabled={!ready || savedTitle === null}
+        {embedded && <button className="button" type="button" disabled={!ready || savedTitle === null || restoring}
           aria-pressed={mode === "history"} onClick={() => setMode(mode === "history" ? "step" : "history")}>History</button>}
+        {embedded && <button className="button" type="button" disabled={!ready || savedTitle === null || save === "saving" || restoring}
+          aria-pressed={mode === "versions"} onClick={() => setMode(mode === "versions" ? "step" : "versions")}>Versions</button>}
         {mode === "settings" && embedded && savedTitle !== null && <button className="button danger" type="button"
           disabled={save === "saving"} onClick={() => {
             setDeleteError("");
@@ -196,7 +216,12 @@ function App() {
           }}>Delete workflow</button>}
       </div>
     </header>
-    {mode === "history" ? <HistoryPanel /> : <div className="workbench">
+    {mode === "versions" ? <VersionsPanel restoring={restoring} unsaved={save === "dirty" || save === "error"}
+      restore={(version, revision) => {
+        setRestoring(true);
+        setNotice("");
+        window.parent.postMessage({ type: "versions.restore", version, revision, confirmed: true }, "*");
+      }} /> : mode === "history" ? <HistoryPanel /> : <div className="workbench">
       <section className="canvas" aria-label="Workflow graph">
         <div className="graph-tools">
           <div className="tools-buttons">

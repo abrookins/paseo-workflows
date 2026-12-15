@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { exampleWorkflow } from "../shared/workflow.ts";
 import { runOptionsSchema } from "../shared/run.ts";
-import { deleteWorkflow } from "../shared/contracts.ts";
+import { deleteWorkflow, restoreWorkflowVersion } from "../shared/contracts.ts";
 import { evidence } from "../server/evidence.ts";
 import { Runner } from "../server/runner.ts";
 import { Store } from "../server/store.ts";
@@ -114,6 +114,35 @@ test("deletes only the confirmed workflow revision and keeps its history", async
   const reopened = new Store(f.directory);
   assert.deepEqual(reopened.definitions(() => []), [other]);
   assert.equal(reopened.historyLog(previous.id, agentId, run.id).status, "completed");
+});
+
+test("versions saved edits and restores the full definition without changing a pinned run", async (t) => {
+  const f = fixture(t);
+  const baseline = f.workflow;
+  writeFileSync(join(f.directory, "definitions.json"), JSON.stringify([baseline]));
+  const original = f.store.definition(baseline.id);
+  assert.equal(original.version, 1);
+  assert.equal(f.store.workflowVersion(baseline.id, 1).savedAt, null);
+  const active = await f.start();
+  const edited = { ...baseline, title: "Edited workflow", steps: baseline.steps.map((step) => ({
+    ...step, position: { ...step.position, y: step.position.y + 200 },
+  })) };
+  f.store.saveDefinition(edited, baseline);
+  f.store.saveDefinition(edited, edited);
+  const versions = f.store.workflowVersions(baseline.id);
+  assert.deepEqual(versions.versions.map(({ version }) => version), [2, 1]);
+  assert.equal(restoreWorkflowVersion.input.safeParse({ workflowId: baseline.id, version: 1, revision: versions.revision }).success, false);
+  assert.throws(() => f.store.restoreDefinition(baseline.id, 1, original.revision), /changed/);
+  assert.throws(() => f.store.restoreDefinition(baseline.id, 42, versions.revision), /does not exist/);
+  assert.deepEqual(f.store.restoreDefinition(baseline.id, 1, versions.revision), baseline);
+  const reopened = new Store(f.directory);
+  assert.deepEqual(reopened.definition(baseline.id).workflow, baseline);
+  assert.notEqual(reopened.definition(baseline.id).revision, original.revision);
+  assert.deepEqual(reopened.workflowVersions(baseline.id).versions.map(({ version, restoredFrom }) => [version, restoredFrom]),
+    [[3, 1], [2, undefined], [1, undefined]]);
+  assert.deepEqual(reopened.workflowVersion(baseline.id, 2).workflow, edited);
+  assert.equal(reopened.get(agentId).id, active.id);
+  assert.deepEqual(reopened.get(agentId).workflow, baseline);
 });
 
 test("validates OpenAPI input schemas and keeps JSON values through execution and history", async (t) => {
