@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { isRunning, type checkpointReplySchema, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
+import { isRunning, type checkpointReplySchema, type DelegatedTask, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
 import { preflight, renderText } from "../shared/authoring.ts";
 import { inputText } from "../shared/inputs.ts";
-import { defaultRetryMessage, fieldValues, retryLimit, waitsForTurnOnEntry, type Workflow } from "../shared/workflow.ts";
+import { defaultRetryMessage, retryLimit, waitsForTurnOnEntry, type Step, type Workflow } from "../shared/workflow.ts";
 import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyValues, initialObjective, scrub, type Turn } from "./evidence.ts";
-import { validateInputs } from "./inputs.ts";
+import { validateInputs, validateOutputSchemas } from "./inputs.ts";
+import { readOutputs, withOutputs } from "./outputs.ts";
 import type { Judge } from "./openai.ts";
 import type { Store } from "./store.ts";
 import type { z } from "zod";
@@ -13,6 +14,8 @@ export interface AgentPort {
   snapshot(): Promise<{ turnId: string | null; blocked: boolean; title?: string }>;
   latestTurn(): Promise<Turn | null>;
   send(text: string, messageId: string): Promise<void>;
+  launchDelegate?(request: { agentId: string; messageId: string; title: string; text: string; signal: AbortSignal }): Promise<void>;
+  stopDelegate?(agentId: string): Promise<unknown>;
 }
 
 type EventDetails = Omit<RunEvent, "id" | "time" | "text">;
@@ -50,6 +53,7 @@ export class Runner {
     const invalid = preflight(workflow, stepId).find(({ severity }) => severity === "error");
     if (invalid) throw new Error(invalid.message);
     const inputs = validateInputs(workflow, options.inputs);
+    validateOutputSchemas(workflow);
     const snapshot = await agent.snapshot();
     const entry = workflow.steps.find(({ id }) => id === stepId);
     if (snapshot.blocked || (snapshot.turnId && !options.silent && !waitsForTurnOnEntry(workflow, entry))) {
@@ -61,10 +65,11 @@ export class Runner {
       id: randomUUID(), workflowId: workflow.id, title: workflow.title, agentId: options.agentId, agentTitle: snapshot.title,
       stepId, status: "judging", retries: {}, events: [], workflow,
       objective: scrub(options.objective), includeToolOutput: options.includeToolOutput,
-      turnId: null, messageId: null, nextStep: null, transitions: 0, lastJudgedTurn: null, inputs, results: {},
+      turnId: null, messageId: null, nextStep: null, transitions: 0, lastJudgedTurn: null, inputs, results: {}, delegates: {},
     };
     if (previous) this.store.archive(previous);
     this.save(run, "Started workflow.", { turnId: snapshot.turnId ?? undefined });
+    if (previous) await this.stopDelegates(previous, agent);
     await this.advance(run, stepId, agent, undefined, options.silent, snapshot.turnId);
     return this.get(run.agentId) ?? run;
   }
@@ -100,7 +105,7 @@ export class Runner {
     if (!turnId || this.shutdown.signal.aborted) return;
     const run = this.get(agentId);
     if (!run || (run.status !== "waiting" && run.status !== "judging") || turnId === run.lastJudgedTurn) return;
-    if (run.status === "judging" || (run.turnId && run.turnId !== turnId)) {
+    if (run.status === "judging" || this.awaitingDelegates(run) || (run.turnId && run.turnId !== turnId)) {
       this.finish(run, "paused", "A newer agent turn started. Workflow paused.", { turnId });
     } else if (!run.messageId && !run.turnId) {
       run.turnId = turnId;
@@ -111,7 +116,7 @@ export class Runner {
   async turnEnded(agentId: string, turnId: string | null, outcome: "completed" | "failed" | "canceled", agent: AgentPort) {
     const run = this.get(agentId);
     if (!run || run.status !== "waiting" || (turnId && run.lastJudgedTurn === turnId)
-        || this.shutdown.signal.aborted) return;
+        || this.awaitingDelegates(run) || this.shutdown.signal.aborted) return;
     if (run.turnId && turnId && run.turnId !== turnId) return;
     const interruption = outcome === "completed" ? undefined : `Agent turn ${outcome}. Workflow paused.`;
     if (!turnId) {
@@ -143,16 +148,34 @@ export class Runner {
         return;
       }
       let outputs: RunEvent["outputs"];
-      if (step?.kind === "agent" && step.outputs?.length) {
-        const block = final?.type === "assistant_message" && final.text.match(/```json\s*([\s\S]*?)\s*```\s*$/i)?.[1];
-        let values: unknown;
-        try { if (block && block.length <= 50000) values = JSON.parse(block); } catch { /* Report the missing format below. */ }
-        const result = fieldValues.safeParse(values);
-        if (!result.success || step.outputs.some((name) => !Object.hasOwn(result.data, name))) {
-          this.finish(run, "paused", `"${step.title}" did not return the declared JSON results.`, { turnId, ...transcript() });
+      if (step?.kind === "agent" && (step.outputSchema || step.outputs?.length)) {
+        const result = readOutputs(final?.type === "assistant_message" ? final.text : undefined, step);
+        if ("error" in result) {
+          const details = { turnId, ...transcript() };
+          const failure = `"${step.title}" did not return the declared JSON results.`;
+          if (!step.outputSchema) {
+            this.finish(run, "paused", failure, details);
+            return;
+          }
+          const redact = redactForRun(run);
+          const reason = redact(result.error);
+          const limit = run.workflow.defaultRetries;
+          const used = run.retries[step.id] ?? 0;
+          this.save(run, `${failure} ${reason}`, details);
+          if (used >= limit) {
+            this.finish(run, "exhausted", `Reached the output retry limit for "${step.title}" (${limit}).`, { turnId });
+            return;
+          }
+          const correction = `Correct the last response while preserving the completed work. Output validation failed: ${reason}`;
+          await this.send(run, agent, run.nextStep, withOutputs(correction, step), {
+            prompt: withOutputs(correction, step, redact),
+          }, turn, (messageId) => {
+            run.retries[step.id] = used + 1;
+            this.save(run, `Output retry ${used + 1} of ${limit} for "${step.title}".`, { turnId, messageId });
+          });
           return;
         }
-        run.results[step.id] = Object.fromEntries(step.outputs.map((key) => [key, result.data[key]]));
+        run.results[step.id] = result.values;
         outputs = historyValues(run.results[step.id], redactForRun(run));
       }
       if (!run.objective) run.objective = initialObjective(turn, redactForRun(run));
@@ -170,6 +193,81 @@ export class Runner {
     if (run && isRunning(run.status) && (archived || run.status !== "awaiting-input")) {
       this.finish(run, "paused", "The agent closed or was archived.");
     }
+  }
+
+  async stopDelegates(run: StoredRun, agent: AgentPort) {
+    await Promise.allSettled(Object.values(run.delegates)
+      .filter((task) => task.status === "running")
+      .map((task) => agent.stopDelegate?.(task.agentId)));
+  }
+
+  async delegateEnded(ownerId: string, childId: string, turnId: string | null, outcome: "completed" | "failed" | "canceled",
+    child: AgentPort, owner: AgentPort) {
+    const initial = this.get(ownerId);
+    const match = initial && Object.entries(initial.delegates).find(([, task]) => task.agentId === childId && task.status === "running");
+    if (!initial || !match || this.shutdown.signal.aborted) return;
+    const [stepId, task] = match;
+    const step = initial.workflow.steps.find((candidate) => candidate.id === stepId);
+    if (step?.kind !== "delegate") return;
+
+    const turn = outcome === "completed" && turnId ? await child.latestTurn().catch(() => null) : null;
+    const answer = turn?.items.findLast((item) => item.type === "assistant_message");
+    const matched = turn !== null && turn.id === turnId && belongsToPrompt(turn, task.messageId);
+    const result = matched ? readOutputs(answer?.text, step) : undefined;
+    const outputs = result && "values" in result ? result.values : undefined;
+    const run = this.get(ownerId);
+    const current = run?.delegates[stepId];
+    if (!run || run.id !== initial.id || current?.agentId !== childId || current.status !== "running" || this.shutdown.signal.aborted) return;
+    const status = outputs ? "completed" : "failed";
+    const redact = historyRedactor([run.inputs, ...Object.values(run.results), outputs ?? {}]);
+    const validationError = step.outputSchema && result && "error" in result ? redact(result.error) : undefined;
+    const reason = outcome !== "completed" ? `Child turn ${outcome}.`
+      : !matched ? "Could not match the child turn to this task." : validationError ?? "The child did not return the declared results.";
+    this.save(run, outputs ? `Delegate "${step.title}" completed.` : `Delegate "${step.title}" failed. ${reason}`, {
+      stepId, turnId: turnId ?? undefined, messageId: task.messageId, delegateAgentId: childId, delegateAttempt: task.attempt,
+      outputs: outputs ? historyValues(outputs, redact) : undefined,
+      answer: matched && answer ? redact(answer.text).slice(-12000) : undefined,
+    }, [stepId, { ...task, status, outputs, validationError }]);
+    if (run.status !== "waiting" || !this.awaitingDelegates(run)?.delegates.includes(stepId)) return;
+    run.status = "judging";
+    this.save(run);
+    const lastTurn = run.lastJudgedTurn ? await owner.latestTurn().catch(() => null) : null;
+    if (!this.current(run)) return;
+    if (run.lastJudgedTurn && lastTurn?.id !== run.lastJudgedTurn) {
+      this.finish(run, "paused", "The coordinating turn changed while waiting for delegates.");
+      return;
+    }
+    await this.advance(run, run.stepId, owner, lastTurn ?? undefined);
+  }
+
+  private awaitingDelegates(run: StoredRun) {
+    const step = run.workflow.steps.find(({ id }) => id === run.stepId);
+    return step?.kind === "await" ? step : undefined;
+  }
+
+  private async launchDelegate(run: StoredRun, step: Extract<Step, { kind: "delegate" }>, agent: AgentPort, attempt: number, signal: AbortSignal,
+    validationError?: string) {
+    if (!agent.launchDelegate) throw new Error("This Paseo host cannot launch delegated tasks.");
+    const rendered = renderPrompt(run, step.input);
+    const task: DelegatedTask = { agentId: randomUUID(), messageId: randomUUID(), attempt, status: "running" };
+    const details = { stepId: step.id, delegateAgentId: task.agentId, delegateAttempt: attempt, messageId: task.messageId };
+    const correction = validationError ? `\n\nThe previous attempt failed output validation: ${validationError}` : "";
+    this.save(run, `Started delegate "${step.title}" (attempt ${attempt}).`, {
+      ...rendered.record, prompt: withOutputs(rendered.record.prompt + correction, step, redactForRun(run)), ...details,
+    }, [step.id, task]);
+    try {
+      await agent.launchDelegate({
+        agentId: task.agentId, messageId: task.messageId, title: step.title,
+        text: withOutputs(rendered.text + correction, step), signal,
+      });
+    } catch (error) {
+      const live = this.get(run.agentId);
+      if (live?.id === run.id && live.delegates[step.id]?.status === "running") {
+        const reason = error instanceof Error ? redactForRun(live)(error.message) : "Agent launch failed.";
+        this.save(live, `Could not start delegate "${step.title}". ${reason}`, details, [step.id, { ...task, status: "failed" }]);
+      }
+    }
+    if (!this.current(run)) await agent.stopDelegate?.(task.agentId).catch(() => undefined);
   }
 
   private async advance(run: StoredRun, target: string | null, agent: AgentPort, turn?: Turn, silent = false, observed?: string | null) {
@@ -204,6 +302,42 @@ export class Runner {
             this.save(run, "Waiting for your decision.", rendered.record);
             return;
           }
+          case "delegate":
+            if (!Object.hasOwn(run.delegates, step.id)) {
+              if (!silent && !await this.stillOwnsTurn(run, agent, turn)) return;
+              await this.launchDelegate(run, step, agent, 1, signal);
+            }
+            target = step.next;
+            break;
+          case "await": {
+            for (const id of step.delegates) {
+              const delegate = run.workflow.steps.find((candidate) => candidate.id === id);
+              let task = this.get(run.agentId)?.delegates[id];
+              if (delegate?.kind !== "delegate" || !task) throw new Error(`Delegate ${id} was not started.`);
+              while (task?.status === "failed" && task.attempt <= (delegate.maxRetries ?? 0)) {
+                if (!await this.stillOwnsTurn(run, agent, turn)) return;
+                await this.launchDelegate(run, delegate, agent, task.attempt + 1, signal, task.validationError);
+                if (!this.current(run)) return;
+                task = this.get(run.agentId)?.delegates[id];
+              }
+            }
+            const tasks = this.get(run.agentId)!.delegates;
+            if (step.delegates.some((id) => tasks[id].status === "running")) {
+              run.status = "waiting";
+              this.save(run, "Waiting for delegated results.");
+              return;
+            }
+            const failed = step.delegates.filter((id) => tasks[id].status !== "completed");
+            if (failed.length) {
+              const names = run.workflow.steps.filter(({ id }) => failed.includes(id)).map(({ title }) => title);
+              this.finish(run, "paused", `Delegated work failed: ${names.join(", ")}. See the task events.`);
+              return;
+            }
+            for (const id of step.delegates) run.results[id] = tasks[id].outputs!;
+            this.save(run, "Collected delegated results.");
+            target = step.next;
+            break;
+          }
           case "agent": {
             const observe = silent || waitsForTurnOnEntry(run.workflow, step);
             if (observe) {
@@ -212,8 +346,8 @@ export class Runner {
             } else {
               const input = renderPrompt(run, step.input);
               if (!run.objective) run.objective = input.record.prompt;
-              await this.send(run, agent, step.next, withOutputs(input.text, step.outputs), {
-                ...input.record, prompt: withOutputs(input.record.prompt, step.outputs),
+              await this.send(run, agent, step.next, withOutputs(input.text, step), {
+                ...input.record, prompt: withOutputs(input.record.prompt, step, redactForRun(run)),
               }, turn);
             }
             return;
@@ -274,9 +408,9 @@ export class Runner {
             }
             if (!this.current(run)) return;
             if (destination?.kind === "agent") run.stepId = destination.id;
-            const outputs = destination?.kind === "agent" ? destination.outputs : undefined;
-            await this.send(run, agent, afterTurn, withOutputs(message, outputs), {
-              ...rendered.record, prompt: withOutputs(recordedMessage, outputs),
+            const resultStep = destination?.kind === "agent" ? destination : undefined;
+            await this.send(run, agent, afterTurn, withOutputs(message, resultStep), {
+              ...rendered.record, prompt: withOutputs(recordedMessage, resultStep, redactForRun(run)),
             }, turn, (messageId) => {
               run.retries[step.id] = used + 1;
               this.save(run, `Retry ${used + 1} of ${limit} for ${step.title || "this step"}.`, {
@@ -347,7 +481,14 @@ export class Runner {
     this.underway.get(run.id)?.abort();
   }
 
-  private save(run: StoredRun, message?: string, details?: EventDetails) {
+  private save(run: StoredRun, message?: string, details?: EventDetails, task?: [string, DelegatedTask]) {
+    const saved = task || Object.keys(run.delegates).length ? this.get(run.agentId) : null;
+    if (saved?.id === run.id) {
+      // A child can finish while the coordinator is waiting on the daemon or judge.
+      run.events = saved.events;
+      run.delegates = saved.delegates;
+    }
+    if (task) run.delegates[task[0]] = task[1];
     if (message) run.events.push({
       id: randomUUID(), time: new Date().toISOString(), text: message.slice(0, 350),
       stepId: run.stepId, turnId: run.turnId ?? undefined, messageId: run.messageId ?? undefined,
@@ -372,9 +513,4 @@ function renderPrompt(run: StoredRun, template: string) {
 
 function redactForRun(run: StoredRun) {
   return historyRedactor([run.inputs, ...Object.values(run.results)]);
-}
-
-function withOutputs(input: string, outputs?: string[]) {
-  if (!outputs?.length) return input;
-  return `${input}\n\nEnd your final reply with a fenced JSON block containing these string fields: ${outputs.join(", ")}. Keep each value under 4,000 characters.`;
 }

@@ -19,6 +19,7 @@ export const inputSchema = z.object({
 export type InputValue = z.output<typeof inputValue>;
 export type InputValues = z.output<typeof inputValues>;
 const fields = z.array(fieldName).max(12).refine((names) => new Set(names).size === names.length, "Use distinct field names.");
+const outputFields = { outputs: fields.optional(), outputSchema: inputSchema.optional() };
 export const decisionFields = {
   prompt: z.string().max(20000),
   outcomes: z.array(z.object({
@@ -29,7 +30,9 @@ export const workflowLayoutSchema = z.enum(["layered", "compact"]);
 export type WorkflowLayout = z.infer<typeof workflowLayoutSchema>;
 const variants = [
   node.extend({ kind: z.literal("start"), next }),
-  node.extend({ kind: z.literal("agent"), next, mode: z.enum(["send", "observe"]), input: z.string().max(20000), outputs: fields.optional() }),
+  node.extend({ kind: z.literal("agent"), next, mode: z.enum(["send", "observe"]), input: z.string().max(20000), ...outputFields }),
+  node.extend({ kind: z.literal("delegate"), next, input: z.string().max(20000), ...outputFields, maxRetries: retries.optional() }),
+  node.extend({ kind: z.literal("await"), next, delegates: z.array(node.shape.id).max(100) }),
   node.extend({
     kind: z.literal("decision"),
     ...decisionFields,
@@ -60,6 +63,8 @@ export const draftWorkflowSchema = z.object({
     variants[3].extend({ position: position.optional() }),
     variants[4].extend({ position: position.optional() }),
     variants[5].extend({ position: position.optional() }),
+    variants[6].extend({ position: position.optional() }),
+    variants[7].extend({ position: position.optional() }),
   ])).min(2).max(100),
 });
 export const workflowSchema = z.object({
@@ -79,6 +84,7 @@ export const workflowSchema = z.object({
 
 export type Workflow = z.infer<typeof workflowSchema>;
 export type Step = z.infer<typeof stepSchema>;
+export type ResultStep = Extract<Step, { kind: "agent" | "delegate" }>;
 export type StepKind = Step["kind"];
 export type StepPosition = Step["position"];
 
@@ -96,6 +102,8 @@ interface StepType<K extends StepKind> {
 export const stepTypes: { [K in StepKind]: StepType<K> } = {
   start: { label: "Start", symbol: "▶", create: (base) => ({ ...base, kind: "start", next: null }) },
   agent: { label: "Agent", symbol: "✦", create: (base) => ({ ...base, kind: "agent", next: null, mode: "send", input: "" }) },
+  delegate: { label: "Delegate", symbol: "↗", create: (base) => ({ ...base, kind: "delegate", next: null, input: "" }) },
+  await: { label: "Wait for results", symbol: "⇥", create: (base) => ({ ...base, kind: "await", next: null, delegates: [] }) },
   decision: {
     label: "Decision", symbol: "◇",
     create: (base) => ({
@@ -112,7 +120,7 @@ export const stepTypes: { [K in StepKind]: StepType<K> } = {
 };
 
 export const defaultRetryMessage = "Continue from your last turn. Address the remaining work and show the evidence before stopping.";
-export const editableKinds = ["agent", "decision", "retry", "checkpoint"] as const;
+export const editableKinds = ["agent", "delegate", "await", "decision", "retry", "checkpoint"] as const;
 
 export function createWorkflow(id: string, title: string): Workflow {
   return {
@@ -199,8 +207,11 @@ export function removeStep(workflow: Workflow, id: string): Workflow {
   if (!step || step.kind === "start" || step.kind === "end") return workflow;
   return {
     ...workflow,
-    steps: workflow.steps.filter((candidate) => candidate.id !== id).map((candidate) =>
-      routes(candidate).reduce((current, route) => route.target === id ? setRoute(current, route.id, null) : current, candidate)),
+    steps: workflow.steps.filter((candidate) => candidate.id !== id).map((candidate) => {
+      const updated = candidate.kind === "await"
+        ? { ...candidate, delegates: candidate.delegates.filter((delegate) => delegate !== id) } : candidate;
+      return routes(updated).reduce((current, route) => route.target === id ? setRoute(current, route.id, null) : current, updated);
+    }),
   };
 }
 

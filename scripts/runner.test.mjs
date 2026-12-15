@@ -8,7 +8,9 @@ import { runOptionsSchema } from "../shared/run.ts";
 import { deleteWorkflow, restoreWorkflowVersion } from "../shared/contracts.ts";
 import { evidence } from "../server/evidence.ts";
 import { Runner } from "../server/runner.ts";
+import { simulate, simulationSchema } from "../server/simulate.ts";
 import { Store } from "../server/store.ts";
+import { preflight } from "../shared/authoring.ts";
 import { openai, verifyOpenAIFile } from "../server/openai.ts";
 
 const agentId = "sandbox-agent";
@@ -68,6 +70,178 @@ test("judges a completed turn, retries with corrections, and stops on Pass", asy
   assert.deepEqual(result.retries, { retry: 1 });
   assert.match(result.events.map(({ text }) => text).join("\n"), /Fail[\s\S]+Retry 1 of 3[\s\S]+Pass/);
   assert.equal(f.messages.length, 2);
+});
+
+const riskOutput = {
+  type: "object",
+  properties: {
+    merge_risk: { type: "string", enum: ["low", "medium", "high"] },
+    evidence: { type: "object", properties: { checks: { type: "integer" } }, required: ["checks"] },
+  },
+  required: ["merge_risk", "evidence"],
+  additionalProperties: false,
+};
+const outputBlock = (value, indent) => ["```json", JSON.stringify(value, null, indent), "```"].join("\n");
+const reportedRisk = { merge_risk: "medium", evidence: { checks: 2 } };
+
+test("retries invalid output with the exact schema before the report decision", async (t) => {
+  let decisions = 0;
+  const f = fixture(t, { async decide(step) {
+    decisions++;
+    assert.equal(step.prompt, 'Verify medium and {"checks":2}.');
+    return { outcomeId: "pass" };
+  } });
+  f.workflow.defaultRetries = 2;
+  const report = f.workflow.steps.find(({ kind }) => kind === "agent");
+  const decision = f.workflow.steps.find(({ kind }) => kind === "decision");
+  decision.prompt = "Verify {{step.agent.merge_risk}} and {{step.agent.evidence}}.";
+  report.outputSchema = { ...riskOutput, properties: { ...riskOutput.properties, merge_risk: { type: "typo" } } };
+  assert.throws(() => f.store.saveDefinition(f.workflow, null), /Invalid output schema for/);
+  await assert.rejects(f.start(), /Invalid output schema for/);
+  report.outputSchema = riskOutput;
+  assert.equal((await f.start()).status, "waiting");
+  const schema = outputBlock(riskOutput, 2);
+  assert(f.messages[0].text.endsWith(schema));
+
+  const missing = await f.complete("missing-risk", "Hold merge. The lease can expire before another worker takes over.");
+  assert.equal(missing.status, "waiting");
+  assert.deepEqual(missing.results, {});
+  assert.match(f.messages[1].text, /Output validation failed: End the reply with a fenced JSON block/);
+  assert(f.messages[1].text.endsWith(schema));
+
+  const invalid = await f.complete("invalid-risk", outputBlock({ ...reportedRisk, merge_risk: "hold" }));
+  assert.equal(invalid.stepId, report.id);
+  assert.deepEqual(invalid.results, {});
+  assert.match(f.messages[2].text, /\/merge_risk must be equal to one of the allowed values/);
+  assert(f.messages[2].text.endsWith(schema));
+  assert.equal(decisions, 0);
+
+  const done = await f.complete("valid-risk", outputBlock(reportedRisk));
+  assert.equal(done.status, "completed");
+  assert.equal(decisions, 1);
+  assert.deepEqual(done.results[report.id], reportedRisk);
+  assert.deepEqual(done.retries, { [report.id]: 2 });
+});
+
+test("exhausts the output retry limit without reaching a decision", async (t) => {
+  const f = fixture(t, { async decide() { assert.fail("The decision must wait for valid output."); } });
+  f.workflow.defaultRetries = 1;
+  f.workflow.steps.find(({ kind }) => kind === "agent").outputSchema = riskOutput;
+  await f.start();
+  await f.complete("missing-first", outputBlock({}));
+  const exhausted = await f.complete("missing-second", outputBlock({}));
+  assert.equal(exhausted.status, "exhausted");
+  assert.equal(f.messages.length, 2);
+  assert.deepEqual(exhausted.results, {});
+});
+
+function delegationFixture(t) {
+  const f = fixture(t);
+  const launches = [];
+  const stops = [];
+  const position = { x: 0, y: 0 };
+  const step = (id, kind, next, data = {}) => ({ id, title: id, kind, position, next, ...data });
+  f.workflow.steps = [
+    step("start", "start", "tests"),
+    step("tests", "delegate", "comments", { input: "Run tests.", outputs: ["result"], maxRetries: 1 }),
+    step("comments", "delegate", "review", { input: "Read comments.", outputs: ["result"] }),
+    step("review", "agent", "collect", { input: "Review the changes.", mode: "send" }),
+    step("collect", "await", "report", { delegates: ["tests", "comments"] }),
+    step("report", "agent", "end", { input: "{{step.tests.result}} and {{step.comments.result}}", mode: "send" }),
+    { id: "end", kind: "end", title: "End", position },
+  ];
+  f.agent.launchDelegate = async (request) => launches.push(request);
+  f.agent.stopDelegate = async (id) => stops.push(id);
+  async function finish(task, result, outcome = "completed") {
+    const id = `${task.agentId}-turn`;
+    const turn = {
+      id, items: [
+        { type: "user_message", text: task.text, clientMessageId: task.messageId },
+        { type: "assistant_message", text: outputBlock({ result }) },
+      ],
+    };
+    await f.runner.delegateEnded(agentId, task.agentId, id, outcome, { async latestTurn() { return turn; } }, f.agent);
+  }
+  return { ...f, launches, stops, finish };
+}
+
+test("a delegated output retry includes its schema and validation error", async (t) => {
+  const f = delegationFixture(t);
+  const tests = f.workflow.steps.find(({ id }) => id === "tests");
+  tests.outputSchema = { type: "object", properties: { result: { type: "boolean" } }, required: ["result"] };
+  const schema = JSON.stringify(tests.outputSchema, null, 2);
+  await f.start();
+  assert(f.launches[0].text.includes(schema));
+  await f.finish(f.launches[0], "passed");
+  await f.finish(f.launches[1], "No comments");
+  await f.complete("review-turn", "Review complete.");
+  assert.match(f.launches[2].text, /previous attempt failed output validation: \/result must be boolean/);
+  assert(f.launches[2].text.includes(schema));
+  await f.finish(f.launches[2], true);
+  assert.match(f.messages[1].text, /true and No comments/);
+  assert.equal((await f.complete("report-turn", "Done")).status, "completed");
+});
+
+test("launches both delegates before review and collects each result once", async (t) => {
+  const f = delegationFixture(t);
+  assert.deepEqual(preflight(f.workflow), []);
+  assert.equal((await f.start()).stepId, "review");
+  assert.equal(f.launches.length, 2);
+  assert.match(f.messages[0].text, /Review the changes/);
+
+  const reading = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const latest = f.agent.latestTurn;
+  f.agent.latestTurn = async () => {
+    reading.resolve();
+    await resume.promise;
+    return latest();
+  };
+  const reviewing = f.complete("review-turn", "Review complete.");
+  await reading.promise;
+  await f.finish(f.launches[1], "No comments");
+  assert.equal(f.runner.get(agentId).stepId, "review");
+  resume.resolve();
+  assert.equal((await reviewing).stepId, "collect");
+  assert.equal(f.messages.length, 1);
+
+  await Promise.all([f.finish(f.launches[0], "Tests passed"), f.finish(f.launches[0], "Tests passed")]);
+  assert.equal(f.messages.length, 2);
+  assert.match(f.messages[1].text, /Tests passed and No comments/);
+  const done = await f.complete("report-turn", "Done");
+  assert.equal(done.status, "completed");
+  assert.equal(done.events.filter(({ text }) => text === 'Delegate "tests" completed.').length, 1);
+  assert.equal(done.events.filter(({ text }) => text === 'Delegate "comments" completed.').length, 1);
+});
+
+test("retries only the failed delegate and stops owned children on request", async (t) => {
+  const f = delegationFixture(t);
+  await f.start();
+  await f.finish(f.launches[0], "", "failed");
+  await f.finish(f.launches[1], "No comments");
+  assert.equal((await f.complete("review-turn", "Review complete.")).stepId, "collect");
+  assert.equal(f.launches.length, 3);
+  assert.equal(f.launches[2].title, "tests");
+  assert.equal(f.runner.get(agentId).delegates.tests.attempt, 2);
+  await f.finish(f.launches[0], "Late result");
+  assert.equal(f.messages.length, 1);
+  const stopped = f.runner.stop(agentId, f.runner.get(agentId).id);
+  await f.runner.stopDelegates(stopped, f.agent);
+  assert.deepEqual(f.stops, [f.launches[2].agentId]);
+  await f.finish(f.launches[2], "Tests passed");
+  assert.equal(f.runner.get(agentId).status, "stopped");
+  assert.equal(f.messages.length, 1);
+});
+
+test("validates delegate dependencies and simulates them without real agents", async (t) => {
+  const f = delegationFixture(t);
+  const result = await simulate(f.workflow, simulationSchema.parse({}));
+  assert.equal(result.status, "completed");
+  assert.match(result.events.findLast(({ prompt }) => prompt)?.prompt, /Simulated result and Simulated result/);
+
+  assert(preflight(f.workflow, "comments").some(({ message }) => message.includes('Launch "tests"')));
+  f.workflow.steps.find(({ id }) => id === "review").input = "{{step.tests.result}}";
+  assert(preflight(f.workflow).some(({ message }) => message.includes('Wait for "tests"')));
 });
 
 test("keeps the step and turn log after another run in the same session", async (t) => {

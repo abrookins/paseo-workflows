@@ -6,7 +6,7 @@ import { historyLogSchema, historyRunSchema, isRunning, storedRunSchema, type St
 import { workflowSchema, type Workflow } from "../shared/workflow.ts";
 import { workflowVersionSchema, type WorkflowVersion } from "../shared/versions.ts";
 import { historyInputValue, historyRedactor, historyValues } from "./evidence.ts";
-import { compileInputSchema } from "./inputs.ts";
+import { validateWorkflowSchemas } from "./inputs.ts";
 
 const definitionsSchema = z.array(workflowSchema).max(100);
 const catalogSchema = z.object({
@@ -83,7 +83,7 @@ export class Store {
       throw new Error("This workflow changed in another editor. Reopen it before saving.");
     }
     if (!workflow.title.trim()) throw new Error("Give the workflow a name.");
-    compileInputSchema(workflow.inputSchema);
+    validateWorkflowSchemas(workflow);
     if (current && restoredFrom === undefined && JSON.stringify(current) === JSON.stringify(workflow)) return current;
     const versions = versionsFor(catalog, workflow.id, current);
     const snapshot = { version: (versions.at(-1)?.version ?? 0) + 1, savedAt: new Date().toISOString(), restoredFrom, workflow };
@@ -205,7 +205,7 @@ function describeLog(run: StoredRun) {
   const workflow = {
     ...run.workflow,
     steps: run.workflow.steps.map((step) => {
-      if (step.kind === "agent") return { ...step, input: redact(step.input).slice(0, 20000) };
+      if (step.kind === "agent" || step.kind === "delegate") return { ...step, input: redact(step.input).slice(0, 20000) };
       if (step.kind === "decision") return { ...step, prompt: redact(step.prompt).slice(0, 20000) };
       if (step.kind === "retry" || step.kind === "checkpoint") {
         return { ...step, message: redact(step.message).slice(0, step.kind === "retry" ? 20000 : 4000) };

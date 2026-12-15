@@ -23,6 +23,12 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
         target = current.next;
         continue;
       }
+      if (current.kind === "delegate" || current.kind === "await") {
+        history.push(current.kind === "delegate" ? `Start delegate · ${current.title}`
+          : `Collect simulated results · ${current.delegates.map((id) => workflow.steps.find((step) => step.id === id)?.title ?? id).join(", ")}`);
+        target = current.next;
+        continue;
+      }
       if (current.kind === "retry") {
         const limit = retryLimit(workflow, current);
         const used = counts[current.id] ?? 0;

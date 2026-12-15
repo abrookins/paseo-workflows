@@ -9,7 +9,7 @@ import { credentialSettings, workflowSettings } from "./shared/settings";
 import { draftWorkflowSchema, exampleWorkflow, workflowLayoutSchema } from "./shared/workflow";
 import { apiKey, openai, verifyOpenAIFile } from "./server/openai";
 import { scrub } from "./server/evidence";
-import { compileInputSchema } from "./server/inputs";
+import { validateWorkflowSchemas } from "./server/inputs";
 import { Runner, type AgentPort } from "./server/runner";
 import { simulate, simulationSchema } from "./server/simulate";
 import { Store } from "./server/store";
@@ -37,6 +37,23 @@ function agentPort(paseo: Paseo, agentId: string): AgentPort {
     },
     send(text, messageId) {
       return agent.send(text, { messageId, activeTurnBehavior: "queue" });
+    },
+    async launchDelegate({ agentId: childId, messageId, title, text, signal }) {
+      const source = (await agent.refresh())?.agent;
+      if (!source?.model || !source.workspaceId) throw new Error("The coordinating agent has no model or workspace.");
+      if (signal.aborted) return;
+      const child = await paseo.workspaces.ref(source.workspaceId).agents.create({
+        agentId: childId, idempotencyKey: childId, parent: agent, title,
+        config: {
+          provider: `${source.provider}/${source.model}`,
+          modeId: source.currentModeId ?? undefined,
+          thinkingOptionId: source.thinkingOptionId ?? undefined,
+        },
+      });
+      if (!signal.aborted) await child.send(text, { messageId, activeTurnBehavior: "queue" });
+    },
+    stopDelegate(childId) {
+      return paseo.agents.ref(childId).archive();
     },
   };
 }
@@ -135,6 +152,7 @@ export default function contribute(server: PluginServerContext) {
       // Only withdraw this workflow's message if a concurrent user turn left it queued.
       await paseo.agents.ref(agentId).queue.withdraw(run.messageId).catch(() => undefined);
     }
+    if (run.status === "stopped") await runner.stopDelegates(run, agentPort(paseo, agentId));
     return summarize(run);
   });
 
@@ -163,7 +181,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const create = defineAgentTool({
     name: "workflows_create",
-    description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End. For typed run inputs, declare properties and required in an OpenAPI 3.1 object inputSchema and reference them as {{input.name}}.",
+    description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End. For typed run inputs, declare an OpenAPI 3.1 object inputSchema and reference values as {{input.name}}. For validated Agent and Delegate results, declare an object outputSchema on the step and reference its properties as {{step.id.name}}.",
     input: z.object({ workflow: draftWorkflowSchema, layout: workflowLayoutSchema.optional() }),
     async execute({ workflow, layout }) {
       await definitions();
@@ -216,7 +234,7 @@ export default function contribute(server: PluginServerContext) {
       const workflow = !input.layout && saved ? saved : arrangeWorkflow(input.workflow ?? saved!, !input.layout, input.layout);
       const diagnostics = preflight(workflow, input.simulation?.stepId);
       try {
-        compileInputSchema(workflow.inputSchema);
+        validateWorkflowSchemas(workflow);
       } catch (error) {
         diagnostics.push({ severity: "error", message: error instanceof Error ? error.message : String(error) });
       }
@@ -252,9 +270,20 @@ export default function contribute(server: PluginServerContext) {
       request.purpose === "interactive" && !request.background
         ? { ...request, tools: [...request.tools, list, get, create, update, versions, restore, preview, observe, status] } : undefined),
     server.addHook("agent.turn.before", async ({ agent, turnId }) => runner.turnStarted(agent.id, turnId)),
-    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) =>
-      runner.turnEnded(agent.id, turnId, outcome.kind, agentPort(paseo, agent.id))),
-    server.addHook("agent.close.after", async ({ agent }) => runner.agentUnavailable(agent.id)),
+    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
+      const port = agentPort(paseo, agent.id);
+      if (agent.parentAgentId) {
+        await runner.delegateEnded(agent.parentAgentId, agent.id, turnId, outcome.kind, port, agentPort(paseo, agent.parentAgentId));
+      }
+      await runner.turnEnded(agent.id, turnId, outcome.kind, port);
+    }),
+    server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
+      if (agent.parentAgentId) {
+        await runner.delegateEnded(agent.parentAgentId, agent.id, null, "canceled",
+          agentPort(paseo, agent.id), agentPort(paseo, agent.parentAgentId));
+      }
+      runner.agentUnavailable(agent.id);
+    }),
     server.addHook("agent.archive.after", async ({ agent }) => runner.agentUnavailable(agent.id, true)),
   ];
   return () => {

@@ -79,7 +79,7 @@ test("scrubs the recorded graph and inspects matching turn inputs and outputs", 
   assert.equal(await frame.getByRole("region", { name: "Recorded workflow graph" }).count(), 0);
 });
 
-test("edits an OpenAPI input schema and sends typed values from the start form", { timeout: 18000 }, async (t) => {
+test("edits input and output schemas and sends typed values from the start form", { timeout: 18000 }, async (t) => {
   const workflow = createWorkflow("typed-inputs", "Typed inputs");
   workflow.steps.find(({ kind }) => kind === "decision").prompt = "Check the review.";
   const schema = {
@@ -117,6 +117,9 @@ test("edits an OpenAPI input schema and sends typed values from the start form",
   await frame.getByRole("button", { name: "Save workflow" }).click();
   await frame.getByRole("alert").filter({ hasText: "Enter a valid JSON schema." }).first().waitFor();
   assert.equal(await page.evaluate(() => window.saved), undefined);
+  await frame.getByRole("button", { name: "Undo", exact: true }).click();
+  await frame.getByText("Enter a valid JSON schema.", { exact: true }).first().waitFor({ state: "hidden" });
+  await frame.getByText("OpenAPI 3.1 input schema", { exact: true }).click();
   await editor.fill(JSON.stringify(schema));
   await frame.getByRole("button", { name: "Save workflow" }).click();
   await page.waitForFunction(() => window.saved);
@@ -130,6 +133,19 @@ test("edits an OpenAPI input schema and sends typed values from the start form",
   await start.click();
   await page.waitForFunction(() => window.started);
   assert.deepEqual(await page.evaluate(() => window.started.inputs), { pr: 2923, publish: false, paths: ["src", "tests"] });
+
+  await frame.getByTestId("rf__node-agent").locator(".step-card").click();
+  await frame.getByText("Output schema", { exact: true }).click();
+  const outputEditor = frame.getByRole("textbox", { name: "Output schema JSON" });
+  await outputEditor.fill("[");
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await frame.getByRole("alert").filter({ hasText: "Enter valid JSON." }).first().waitFor();
+  assert.equal(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "agent").outputSchema), undefined);
+  const outputSchema = { type: "object", properties: { risk: { enum: ["low", "medium", "high"] } }, required: ["risk"] };
+  await outputEditor.fill(JSON.stringify(outputSchema));
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await page.waitForFunction(() => window.saved.steps.some(({ outputSchema }) => outputSchema));
+  assert.deepEqual(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "agent").outputSchema), outputSchema);
 });
 
 test("keeps unsaved edits marked during a save and asks before deleting", { timeout: 15000 }, async (t) => {
@@ -144,7 +160,7 @@ test("keeps unsaved edits marked during a save and asks before deleting", { time
         if (data.type === "workflow.ready") source.postMessage({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} }, "*");
         if (data.type === "workflow.modified") window.modified = data.modified;
         if (data.type === "workflow.save") {
-          window.finishSaving = () => source.postMessage({ type: "workflow.saved", ok: true, title: data.workflow.title }, "*");
+          window.finishSaving = (ok = true) => source.postMessage({ type: "workflow.saved", ok, title: data.workflow.title }, "*");
         }
         if (data.type === "workflow.delete") {
           window.deleteRequest = data;
@@ -165,10 +181,34 @@ test("keeps unsaved edits marked during a save and asks before deleting", { time
   await frame.getByText("Save this workflow before closing to keep your edits.").waitFor();
   await frame.getByRole("button", { name: "Save workflow", exact: true }).click();
   await page.waitForFunction(() => typeof window.finishSaving === "function");
-  await name.fill("Newer edit");
+  await frame.getByRole("button", { name: "Undo", exact: true }).click();
+  await frame.getByRole("heading", { name: "Example workflow", exact: true }).waitFor();
+  await frame.getByText("Save this workflow before closing to keep your edits.").waitFor({ timeout: 2000 });
+  assert.equal(await page.evaluate(() => window.modified), true);
+  await frame.getByRole("button", { name: "Redo", exact: true }).click();
+  await name.fill("Newer ");
+  await name.pressSequentially("edit");
   await page.evaluate(() => window.finishSaving());
   await frame.getByText("Unsaved", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.modified), true);
+  await frame.getByRole("button", { name: "Undo", exact: true }).click();
+  await frame.getByRole("heading", { name: "First edit", exact: true }).waitFor();
+  await page.waitForFunction(() => window.modified === false);
+  await frame.getByRole("button", { name: "Redo", exact: true }).click();
+  await frame.getByRole("heading", { name: "Newer edit", exact: true }).waitFor();
+  await page.waitForFunction(() => window.modified === true);
+  await frame.getByRole("button", { name: "Undo", exact: true }).click();
+  await name.fill("Different edit");
+  assert.equal(await frame.getByRole("button", { name: "Redo", exact: true }).isDisabled(), true);
+  await page.evaluate(() => { window.finishSaving = undefined; });
+  await frame.getByRole("button", { name: "Save workflow", exact: true }).click();
+  await page.waitForFunction(() => typeof window.finishSaving === "function");
+  await frame.getByRole("button", { name: "Undo", exact: true }).click();
+  await frame.getByRole("heading", { name: "First edit", exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.modified), true);
+  await page.evaluate(() => window.finishSaving(false));
+  await page.waitForFunction(() => window.modified === false);
+  await frame.getByRole("button", { name: "Redo", exact: true }).click();
 
   const remove = frame.getByRole("button", { name: "Delete workflow", exact: true });
   await remove.click();
@@ -229,6 +269,7 @@ test("previews a past version and confirms restore before replacing unsaved edit
   await frame.getByRole("button", { name: "Restore this version" }).click();
   await confirmation.getByRole("button", { name: "Restore version", exact: true }).click();
   await frame.getByRole("heading", { name: "First title", exact: true }).waitFor();
+  assert.equal(await frame.getByRole("button", { name: "Undo", exact: true }).isDisabled(), true);
   assert.deepEqual(await page.evaluate(() => window.restoreRequest), { type: "versions.restore", version: 1, revision, confirmed: true });
 });
 
@@ -304,6 +345,11 @@ test("arranges the graph and previews a checkpoint without running an agent", { 
   await page.getByText("Unsaved", { exact: true }).waitFor();
   const canClose = () => page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
   assert.equal(await canClose(), false);
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.getByText("Unsaved", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await canClose(), true);
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  await page.getByText("Unsaved", { exact: true }).waitFor();
   await page.getByRole("button", { name: "Save workflow", exact: true }).click();
   assert.equal(await canClose(), true);
   const steps = await page.evaluate(() => JSON.parse(localStorage.getItem("paseo-workflows-preview"))[0].steps);
@@ -318,6 +364,53 @@ test("arranges the graph and previews a checkpoint without running an agent", { 
   await page.getByRole("button", { name: "Decline", exact: true }).click();
   await page.getByText("Checkpoint declined.", { exact: true }).waitFor();
   await page.getByText("Workflow complete.", { exact: true }).waitFor();
+});
+
+test("undoes a connected decision and its retry together and resets history when switching workflows", { timeout: 15000 }, async (t) => {
+  const first = createWorkflow("first", "First workflow");
+  first.inputSchema = { type: "object", properties: { pr: { type: "integer" } } };
+  const second = createWorkflow("second", "Second workflow");
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1100, height: 900 } });
+  await page.addInitScript((definitions) => localStorage.setItem("paseo-workflows-preview", JSON.stringify(definitions)), [first, second]);
+  await page.goto(new URL("../preview/index.html", import.meta.url).href);
+  const undo = page.getByRole("button", { name: "Undo", exact: true });
+  const redo = page.getByRole("button", { name: "Redo", exact: true });
+  const picker = page.getByRole("combobox", { name: "Open workflow" });
+
+  await page.getByRole("combobox", { name: "Pass destination" }).selectOption("new:decision");
+  await page.getByText("7 steps", { exact: false }).waitFor();
+  await undo.click();
+  await page.getByText("5 steps", { exact: false }).waitFor();
+  await page.getByTestId("rf__edge-decision/pass").waitFor();
+  await page.getByText("Unsaved", { exact: true }).waitFor({ state: "hidden" });
+  await redo.click();
+  await page.getByText("7 steps", { exact: false }).waitFor();
+
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await picker.selectOption("second");
+  assert.equal(await picker.inputValue(), "first");
+  assert.equal(await undo.isEnabled(), true);
+  page.once("dialog", (dialog) => dialog.accept());
+  await picker.selectOption("second");
+  await page.getByRole("heading", { name: "Second workflow", exact: true }).waitFor();
+  assert.equal(await undo.isDisabled(), true);
+  assert.equal(await redo.isDisabled(), true);
+  await picker.selectOption("first");
+  await page.getByRole("heading", { name: "First workflow", exact: true }).waitFor();
+  await page.getByText("5 steps", { exact: false }).waitFor();
+  assert.equal(await undo.isDisabled(), true);
+  assert.equal(await redo.isDisabled(), true);
+
+  await page.getByRole("button", { name: "Workflow settings", exact: true }).click();
+  const schema = page.getByRole("textbox", { name: "Schema JSON", exact: true });
+  const initialSchema = await schema.inputValue();
+  await schema.fill("{");
+  await page.getByText("Unsaved", { exact: true }).waitFor();
+  await schema.fill(initialSchema);
+  await page.getByText("Unsaved", { exact: true }).waitFor({ state: "hidden", timeout: 2000 });
+  assert.equal(await undo.isDisabled(), true);
 });
 
 test("pans, moves and wires steps, and deletes selections on the canvas", { timeout: 25000 }, async (t) => {
@@ -369,6 +462,11 @@ test("pans, moves and wires steps, and deletes selections on the canvas", { time
   assert.equal(await page.getByText("Unsaved", { exact: true }).count(), 0);
   await page.mouse.up();
   await page.getByText("Unsaved", { exact: true }).waitFor();
+  await page.keyboard.press("Control+z");
+  await page.getByText("Unsaved", { exact: true }).waitFor({ state: "hidden" });
+  assert(Math.abs((await center(agent)).y - start.y) < 10);
+  await page.keyboard.press("Control+Shift+z");
+  await page.getByText("Unsaved", { exact: true }).waitFor();
   const save = page.getByRole("button", { name: "Save workflow", exact: true });
   const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem("paseo-workflows-preview"))[0]);
   await save.click();
@@ -381,6 +479,10 @@ test("pans, moves and wires steps, and deletes selections on the canvas", { time
   assert.match(await pass.getAttribute("class"), /\bselected\b/);
   await page.keyboard.press("Backspace");
   await pass.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await pass.getByText("Pass · Loop", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  await pass.waitFor({ state: "detached" });
 
   await port("agent", "next").click();
   await port("agent", "in").click();
@@ -390,12 +492,25 @@ test("pans, moves and wires steps, and deletes selections on the canvas", { time
   assert.equal((await saved()).steps.find(({ id }) => id === "agent").next, "agent");
 
   await agent.click();
+  const results = page.getByRole("textbox", { name: "Result names" });
+  await results.fill("evidence");
+  await results.press("Tab");
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  assert.equal(await results.inputValue(), "");
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  assert.equal(await results.inputValue(), "evidence");
   const title = page.getByRole("textbox", { name: "Step name" });
   await title.press("End");
   await title.press("Backspace");
   await agent.waitFor();
   await agent.click();
   await page.keyboard.press("Delete");
+  await agent.waitFor({ state: "detached" });
+  await loop.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await agent.waitFor();
+  await loop.waitFor();
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
   await agent.waitFor({ state: "detached" });
   await loop.waitFor({ state: "detached" });
   await node("start").click();

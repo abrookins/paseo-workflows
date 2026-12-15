@@ -125,6 +125,17 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
     </div>
     {active && <div className="section">
       <div className="section-head"><h3>{active.title}</h3><span className={`run-status ${active.status}`}>{active.status}</span></div>
+      {Object.keys(active.delegates).length > 0 && <ul className="run-history" aria-label="Delegated tasks">
+        {Object.entries(active.delegates).map(([id, task]) => {
+          const events = active.events.filter((event) => event.delegateAgentId === task.agentId);
+          const elapsed = task.status !== "running" && events.length > 1
+            ? ` · ${Math.round((Date.parse(events.at(-1)!.time) - Date.parse(events[0].time)) / 1000)}s` : "";
+          return <li key={id}><button className="button small" type="button"
+            onClick={() => send({ type: "run.openDelegate", agentId: task.agentId })}>
+            {workflow.steps.find((step) => step.id === id)?.title || id}
+          </button> {task.status}{elapsed}{task.attempt > 1 ? ` · attempt ${task.attempt}` : ""}</li>;
+        })}
+      </ul>}
       {active.status === "awaiting-input" && active.checkpoint &&
         <CheckpointPrompt key={active.checkpoint.id} prompt={active.checkpoint.message} disabled={working} answer={(choice, response) => {
           setWorking(true);

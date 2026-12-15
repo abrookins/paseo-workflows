@@ -22,6 +22,7 @@ const incoming = z.discriminatedUnion("type", [
   z.object({ type: z.literal("run.get"), agentId: z.string().max(128) }),
   z.object({ type: z.literal("run.start"), options: runOptionsSchema }),
   z.object({ type: z.literal("run.stop"), agentId: z.string().max(128), id: z.string().max(128) }),
+  z.object({ type: z.literal("run.openDelegate"), agentId: z.string().uuid() }),
   answerCheckpoint.input.extend({ type: z.literal("run.checkpoint") }),
   listRunHistory.input.omit({ workflowId: true }).extend({ type: z.literal("history.list") }),
   getRunLog.input.omit({ workflowId: true }).extend({ type: z.literal("history.log") }),
@@ -33,7 +34,7 @@ export function useWorkflows(hostId: string) {
   return useQuery({ queryKey: ["workflows", hostId], queryFn: () => list({}), refetchOnMount: "always" });
 }
 
-export function Builder({ host, theme, params, workspaceId, tab }: Pick<PluginScreenProps, "host" | "theme"> & {
+export function Builder({ host, theme, navigation, params, workspaceId, tab }: Pick<PluginScreenProps, "host" | "theme" | "navigation"> & {
   params: z.infer<typeof builderParams>; workspaceId?: string; tab?: PluginTab;
 }) {
   const workflows = useWorkflows(host.id);
@@ -45,13 +46,14 @@ export function Builder({ host, theme, params, workspaceId, tab }: Pick<PluginSc
     </View>;
   }
   return <Editor key={`${params.workflowId ?? "default"}/${params.agentId ?? ""}`} definitions={workflows.data}
-    workflowId={params.workflowId} theme={theme} workspaceId={workspaceId} preferredAgent={params.agentId} tab={tab} />;
+    workflowId={params.workflowId} theme={theme} navigation={navigation} workspaceId={workspaceId} preferredAgent={params.agentId} tab={tab} />;
 }
 
-function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent, tab }: {
+function Editor({ definitions, workflowId, theme, navigation, workspaceId, preferredAgent, tab }: {
   definitions: Workflow[];
   workflowId?: string; workspaceId?: string; preferredAgent?: string;
   theme: PluginScreenProps["theme"];
+  navigation?: PluginScreenProps["navigation"];
   tab?: PluginTab;
 }) {
   const frame = useRef<HtmlFrameHandle>(null);
@@ -87,6 +89,10 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent, t
       onMessage={async (value) => {
         const { data } = incoming.safeParse(value);
         if (!data) return;
+        if (data.type === "run.openDelegate") {
+          navigation?.openAgent({ agentId: data.agentId });
+          return;
+        }
         if (data.type === "workflow.modified") {
           tab?.setModified?.(data.modified && !deleted.current);
           return;

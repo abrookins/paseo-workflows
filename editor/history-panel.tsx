@@ -126,6 +126,8 @@ function EventLog({ log }: { log: Log }) {
   return <>
     {event && <div className="history-timeline">
       <div className="section-head"><h3>{stepTitle(event.stepId)}</h3><time dateTime={event.time}>{formatTime(event.time)}</time></div>
+      {event.delegateAgentId && <button className="button small" type="button"
+        onClick={() => send({ type: "run.openDelegate", agentId: event.delegateAgentId })}>Open delegate</button>}
       <div className="history-scrubber">
         <button className="button small" type="button" disabled={index === 0} onClick={() => setIndex(index - 1)}>Previous event</button>
         <input type="range" aria-label="Timeline position" min={0} max={last} value={index} disabled={last === 0}

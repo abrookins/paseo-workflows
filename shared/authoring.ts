@@ -141,7 +141,7 @@ function compactLayout(workflow: Workflow, loops: Set<string>, rank: (id: string
 
 const variable = /\{\{\s*(input\.[\w-]+|step\.[\w-]+\.[\w-]+)\s*\}\}/g;
 
-export function renderText(text: string, inputs: InputValues, results: Record<string, Record<string, string>>,
+export function renderText(text: string, inputs: InputValues, results: Record<string, InputValues>,
   format?: (name: string, value: InputValue) => string) {
   const rendered = text.replace(variable, (_, name: string) => {
     const [kind, id, field] = name.split(".");
@@ -162,6 +162,20 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const steps = new Map(workflow.steps.map((step) => [step.id, step]));
   const inputs = new Set(inputFields(workflow).map(({ name }) => name));
+  function canReach(target: string, skip: (step: Step) => boolean) {
+    const seen = new Set<string>();
+    const toVisit = root ? [root] : [];
+    while (toVisit.length) {
+      const id = toVisit.pop()!;
+      const step = steps.get(id);
+      if (!step || seen.has(id)) continue;
+      if (id === target) return true;
+      if (skip(step)) continue;
+      seen.add(id);
+      for (const route of routes(step)) if (route.target) toVisit.push(route.target);
+    }
+    return false;
+  }
   if (!workflow.title.trim()) diagnostics.push({ severity: "error", message: "Give the workflow a name." });
   while (pending.length) {
     const id = pending.pop()!;
@@ -178,15 +192,34 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
       }
     }
     if (step.kind === "checkpoint" && !step.message.trim()) error(`Describe what "${step.title}" needs approved.`);
-    const text = step.kind === "agent" ? step.input : step.kind === "decision" ? step.prompt
+    if (step.kind === "delegate" && !step.input.trim()) error(`Add instructions for "${step.title}".`);
+    if (step.kind === "await") {
+      if (!step.delegates.length || new Set(step.delegates).size !== step.delegates.length) {
+        error(`Choose distinct delegates for "${step.title}".`);
+      }
+      for (const delegate of step.delegates) {
+        const producer = steps.get(delegate);
+        if (producer?.kind !== "delegate") error(`"${step.title}" refers to a missing delegate ${delegate}.`);
+        else if (canReach(id, (candidate) => candidate.id === delegate)) {
+          error(`Launch "${producer.title}" on every path to "${step.title}".`);
+        }
+      }
+    }
+    const text = step.kind === "agent" || step.kind === "delegate" ? step.input : step.kind === "decision" ? step.prompt
       : step.kind === "retry" || step.kind === "checkpoint" ? step.message : "";
     for (const [, name] of text.matchAll(variable)) {
       const [kind, source, field] = name.split(".");
       const producer = steps.get(source);
+      const producesField = (producer?.kind === "agent" || producer?.kind === "delegate") &&
+        (producer.outputSchema ? Object.hasOwn(producer.outputSchema.properties ?? {}, field) : producer.outputs?.includes(field));
       if (kind === "input" ? !inputs.has(source)
-        : !(producer?.kind === "agent" && producer.outputs?.includes(field))
+        : !producesField
           && !(producer?.kind === "checkpoint" && ["choice", "response"].includes(field))) {
         error(`"${step.title}" refers to undeclared value ${name}.`);
+      }
+      if (kind === "step" && producer?.kind === "delegate" && producesField &&
+        canReach(id, (candidate) => candidate.kind === "await" && candidate.delegates.includes(source))) {
+        error(`Wait for "${producer.title}" before using its result in "${step.title}".`);
       }
     }
     for (const route of routes(step)) {

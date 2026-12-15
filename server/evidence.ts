@@ -23,8 +23,8 @@ export function historyValue(name: string, value: string, redact = scrub) {
   return value && sensitiveField(name) ? "[redacted]" : redact(value).slice(0, 4000);
 }
 
-export function historyValues(values: Record<string, string>, redact = scrub) {
-  return Object.fromEntries(Object.entries(values).map(([name, value]) => [name, historyValue(name, value, redact)]));
+export function historyValues(values: InputValues, redact = scrub): InputValues {
+  return Object.fromEntries(Object.entries(values).map(([name, value]) => [name, historyInputValue(name, value, redact)]));
 }
 
 export function historyInputValue(name: string, value: InputValue, redact = scrub): InputValue {
