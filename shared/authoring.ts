@@ -8,7 +8,7 @@ export type Diagnostic = { stepId?: string; severity: "error" | "warning"; messa
 const columnWidth = 285;
 const layoutHeight = (step: Step) => Math.max(155, (routes(step).length + 1) * 30) + 70;
 
-export function arrangeWorkflow(draft: WorkflowDraft, preserve = false, layout: WorkflowLayout = "layered"): Workflow {
+export function arrangeWorkflow(draft: WorkflowDraft, preserve = false, layout: WorkflowLayout = "compact"): Workflow {
   const workflow = workflowSchema.parse({
     ...draft, steps: draft.steps.map((step) => ({ ...step, position: step.position ?? { x: 0, y: 0 } })),
   });
@@ -30,7 +30,7 @@ export function arrangeWorkflow(draft: WorkflowDraft, preserve = false, layout: 
     return value;
   }
 
-  if (layout === "compact" && !preserve) {
+  if (layout === "compact" && (!preserve || draft.steps.every(({ position }) => !position))) {
     const compact = compactLayout(workflow, loops, rank);
     if (compact) return compact;
   }

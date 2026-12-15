@@ -240,10 +240,10 @@ test("keeps shortcut branches and retry returns clear of cards", { timeout: 2500
     { id: "empty", label: "No feedback", target: "end" },
     { id: "blocked", label: "User input needed", target: "end" },
   );
-  workflow.steps.find(({ id }) => id === "end").position = { x: 1050, y: 0 };
-  workflow.steps.find(({ id }) => id === "retry").position = { x: 490, y: 225 };
+  workflow.steps.find(({ id }) => id === "end").position = { x: 1140, y: 0 };
+  workflow.steps.find(({ id }) => id === "retry").position = { x: 570, y: 240 };
   workflow.steps.push({
-    ...stepTypes.agent.create({ id: "publish", title: "Publish approved changes", position: { x: 770, y: 0 } }),
+    ...stepTypes.agent.create({ id: "publish", title: "Publish approved changes", position: { x: 855, y: 0 } }),
     next: "end",
   });
 
@@ -300,14 +300,17 @@ test("arranges the graph and previews a checkpoint without running an agent", { 
   const page = await browser.newPage({ viewport: { width: 960, height: 700 } });
   await page.addInitScript((definition) => localStorage.setItem("paseo-workflows-preview", JSON.stringify([definition])), workflow);
   await page.goto(new URL("../preview/index.html", import.meta.url).href);
-  await page.getByRole("button", { name: "Arrange", exact: true }).click();
+  await page.getByRole("button", { name: "Auto-arrange", exact: true }).click();
   await page.getByText("Unsaved", { exact: true }).waitFor();
   const canClose = () => page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
   assert.equal(await canClose(), false);
   await page.getByRole("button", { name: "Save workflow", exact: true }).click();
   assert.equal(await canClose(), true);
-  const positions = await page.evaluate(() => JSON.parse(localStorage.getItem("paseo-workflows-preview"))[0].steps.map(({ position }) => position));
-  assert.equal(new Set(positions.map(JSON.stringify)).size, workflow.steps.length);
+  const steps = await page.evaluate(() => JSON.parse(localStorage.getItem("paseo-workflows-preview"))[0].steps);
+  assert.equal(new Set(steps.map(({ position }) => JSON.stringify(position))).size, workflow.steps.length);
+  const byId = new Map(steps.map(({ id, position }) => [id, position]));
+  assert.equal(byId.get("retry").x, byId.get("decision").x);
+  assert(byId.get("retry").y > byId.get("decision").y);
   await page.getByRole("button", { name: "Preview", exact: true }).click();
   await page.getByRole("button", { name: "Start preview", exact: true }).click();
   await page.getByRole("button", { name: "End agent turn", exact: true }).click();

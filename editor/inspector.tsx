@@ -126,7 +126,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
             id: newId(), label: "New outcome", target: null,
           }] })}>+ Outcome</button>}
       </div>
-      {step.kind === "decision" && <label className="field">Primary route for compact layout
+      {step.kind === "decision" && <label className="field">Primary route for auto-arrange
         <select value={step.primaryOutcome ?? ""} onChange={(event) => update({ ...step, primaryOutcome: event.target.value || undefined })}>
           <option value="">Automatic</option>
           {step.outcomes.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}

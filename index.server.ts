@@ -206,7 +206,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const preview = defineAgentTool({
     name: "workflows_preview",
-    description: "Preflight a draft or saved workflow without saving or running it. Use layout compact to preview rejoining branches in separate rows. Set primaryOutcome on a decision to choose its main route. Returns arranged steps, a Mermaid diagram, and optionally a simulation. Simulation sends no agent messages and calls no model.",
+    description: "Preflight a draft or saved workflow without saving or running it. Unpositioned drafts use compact layout. Pass layout compact to re-arrange a saved workflow for preview, or layered for a left-to-right layered layout. Set primaryOutcome on a decision to choose its main route. Returns arranged steps, a Mermaid diagram, and optionally a simulation. Simulation sends no agent messages and calls no model.",
     input: z.object({ workflowId: workflowId.optional(), workflow: draftWorkflowSchema.optional(), simulation: simulationSchema.optional(),
       layout: workflowLayoutSchema.optional() }),
     async execute(input) {

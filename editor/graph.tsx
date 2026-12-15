@@ -157,6 +157,7 @@ export function Graph({ workflow, selected, selectedRoute, select, edit, connect
     const loops = loopRoutes(workflow);
     const byId = new Map(workflow.steps.map((step) => [step.id, step]));
     const laneEnds: number[] = [];
+    const loopSpans: { left: number; right: number }[][] = [];
     const ordered = [...workflow.steps].sort((a, b) => a.position.x - b.position.x);
     return ordered.flatMap((step) => routes(step).flatMap((route, index) => {
       const target = route.target && byId.get(route.target);
@@ -167,7 +168,13 @@ export function Graph({ workflow, selected, selectedRoute, select, edit, connect
       const color = edgeColors[kind] ?? edgeColors.next;
       const label = loop ? [route.label, "Loop"].filter(Boolean).join(" · ") : route.label;
       let lane = index;
-      if (!loop && target.position.x > step.position.x) {
+      if (loop) {
+        const left = Math.min(step.position.x, target.position.x);
+        const right = Math.max(step.position.x, target.position.x);
+        lane = loopSpans.findIndex((spans) => spans.every((span) => right < span.left || left > span.right));
+        if (lane < 0) lane = loopSpans.length;
+        (loopSpans[lane] ??= []).push({ left, right });
+      } else if (target.position.x > step.position.x) {
         lane = laneEnds.findIndex((end) => end <= step.position.x);
         if (lane < 0) lane = laneEnds.length;
         laneEnds[lane] = target.position.x;

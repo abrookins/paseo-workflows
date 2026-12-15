@@ -63,8 +63,10 @@ test("packs rejoining detours off the main route and honors the preferred outcom
   for (const [id, next] of [["ask", "verify"], ["verify", "report"], ["report", "end"]]) {
     workflow.steps.push({ id, kind: "agent", title: id, position, input: "Continue", mode: "send", next });
   }
-  const layered = arrangeWorkflow(workflow);
-  const compact = arrangeWorkflow(workflow, false, "compact");
+  const layered = arrangeWorkflow(workflow, false, "layered");
+  const compact = arrangeWorkflow(workflow);
+  const unpositioned = { ...workflow, steps: workflow.steps.map(({ position, ...step }) => step) };
+  assert.deepEqual(arrangeWorkflow(unpositioned, true), compact);
   const place = (id) => compact.steps.find((step) => step.id === id).position;
   assert.equal(place("report").y, 0);
   assert.equal(place("ask").x, place("verify").x);

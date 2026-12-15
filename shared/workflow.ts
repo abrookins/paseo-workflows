@@ -119,13 +119,13 @@ export function createWorkflow(id: string, title: string): Workflow {
     id, title, defaultRetries: 3,
     steps: [
       { ...stepTypes.start.create({ id: "start", title: "Start", position: { x: 0, y: 0 } }), next: "agent" },
-      { ...stepTypes.agent.create({ id: "agent", title: "Work the task", position: { x: 245, y: 0 } }), next: "decision" },
+      { ...stepTypes.agent.create({ id: "agent", title: "Work the task", position: { x: 285, y: 0 } }), next: "decision" },
       {
-        ...stepTypes.decision.create({ id: "decision", title: "Check progress", position: { x: 490, y: 0 } }),
+        ...stepTypes.decision.create({ id: "decision", title: "Check progress", position: { x: 570, y: 0 } }),
         outcomes: [{ id: "pass", label: "Pass", target: "end" }, { id: "fail", label: "Fail", target: "retry" }],
       },
-      { ...stepTypes.end.create({ id: "end", title: "End", position: { x: 770, y: -96 } }) },
-      { ...stepTypes.retry.create({ id: "retry", title: "Continue the task", position: { x: 770, y: 132 } }), next: "agent" },
+      { ...stepTypes.end.create({ id: "end", title: "End", position: { x: 855, y: 0 } }) },
+      { ...stepTypes.retry.create({ id: "retry", title: "Continue the task", position: { x: 570, y: 240 } }), next: "agent" },
     ],
   };
 }

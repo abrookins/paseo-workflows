@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@xyflow/react/dist/style.css";
 import "./style.css";
-import { createWorkflow, editableKinds, exampleWorkflow, inputSchema, removeStep, setRoute, stepTypes, workflowSchema, type Step, type Workflow, type WorkflowLayout } from "../shared/workflow";
+import { createWorkflow, editableKinds, exampleWorkflow, inputSchema, removeStep, setRoute, stepTypes, workflowSchema, type Step, type Workflow } from "../shared/workflow";
 import { Graph } from "./graph";
 import { arrangeWorkflow } from "../shared/authoring";
 import { HistoryPanel } from "./history-panel";
@@ -203,10 +203,10 @@ function App() {
     <div className="loading" role="status">Workflow deleted. Run history was kept.</div>
   </main>;
 
-  function arrange(layout: WorkflowLayout) {
+  function autoArrange() {
     const parsed = workflowSchema.safeParse(workflow);
     if (!parsed.success) { setNotice("Fix the workflow fields before arranging it."); return; }
-    change(() => arrangeWorkflow(parsed.data, false, layout));
+    change(() => arrangeWorkflow(parsed.data));
     setArrangement((value) => value + 1);
   }
 
@@ -258,8 +258,7 @@ function App() {
                 add(kind);
               }}><span className={`step-icon ${kind}`} aria-hidden>{stepTypes[kind].symbol}</span>{stepTypes[kind].label}</button>)}</div>
             </details>
-            <button className="button" type="button" disabled={!ready} onClick={() => arrange("layered")}>Arrange</button>
-            <button className="button" type="button" disabled={!ready} onClick={() => arrange("compact")}>Compact layout</button>
+            <button className="button" type="button" disabled={!ready} onClick={autoArrange}>Auto-arrange</button>
             <button className="button" type="button" onClick={() => setMode(mode === "settings" ? "closed" : "settings")}>Workflow settings</button>
           </div>
         </div>
