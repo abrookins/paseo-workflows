@@ -52,6 +52,31 @@ test("arranges agent-authored steps and reports actionable draft diagnostics", (
     severity === "error" && stepId === "decision" && message.includes("Pass")));
 });
 
+test("packs rejoining detours off the main route and honors the preferred outcome", () => {
+  const workflow = exampleWorkflow();
+  const decision = workflow.steps.find(({ id }) => id === "decision");
+  decision.primaryOutcome = "pass";
+  decision.outcomes.push({ id: "ask", label: "Ask first", target: "ask" });
+  const pass = decision.outcomes.find(({ id }) => id === "pass");
+  pass.target = "report";
+  const position = { x: 0, y: 0 };
+  for (const [id, next] of [["ask", "verify"], ["verify", "report"], ["report", "end"]]) {
+    workflow.steps.push({ id, kind: "agent", title: id, position, input: "Continue", mode: "send", next });
+  }
+  const layered = arrangeWorkflow(workflow);
+  const compact = arrangeWorkflow(workflow, false, "compact");
+  const place = (id) => compact.steps.find((step) => step.id === id).position;
+  assert.equal(place("report").y, 0);
+  assert.equal(place("ask").x, place("verify").x);
+  assert.notEqual(place("ask").y, place("verify").y);
+  assert(place("retry").y > 0);
+  assert(place("end").x < layered.steps.find(({ id }) => id === "end").position.x);
+  assert.deepEqual(compact.steps.map(routes), workflow.steps.map(routes));
+  delete decision.primaryOutcome;
+  assert.deepEqual(arrangeWorkflow(workflow, false, "compact").steps.map(({ position }) => position),
+    compact.steps.map(({ position }) => position));
+});
+
 test("simulates retry exhaustion and human decisions through the real runner", async () => {
   const workflow = exampleWorkflow();
   workflow.steps.find(({ kind }) => kind === "decision").outcomes[0].target = "handoff";

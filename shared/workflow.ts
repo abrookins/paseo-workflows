@@ -25,12 +25,15 @@ export const decisionFields = {
     id: z.string(), label: z.string().max(60), description: z.string().max(500).optional(), target: next,
   })).min(1).max(20),
 };
+export const workflowLayoutSchema = z.enum(["layered", "compact"]);
+export type WorkflowLayout = z.infer<typeof workflowLayoutSchema>;
 const variants = [
   node.extend({ kind: z.literal("start"), next }),
   node.extend({ kind: z.literal("agent"), next, mode: z.enum(["send", "observe"]), input: z.string().max(20000), outputs: fields.optional() }),
   node.extend({
     kind: z.literal("decision"),
     ...decisionFields,
+    primaryOutcome: z.string().optional(),
   }),
   node.extend({
     kind: z.literal("retry"), next, maxRetries: retries.nullable(),

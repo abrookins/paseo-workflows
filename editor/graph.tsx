@@ -43,6 +43,16 @@ function RouteEdge(props: EdgeProps<WorkflowEdge>) {
   const gap = targetX - sourceX;
   const midpoint = (sourceX + targetX) / 2;
   const laneY = useNodesStore(({ nodeLookup }) => {
+    const from = nodeLookup.get(source);
+    const to = nodeLookup.get(target);
+    if (!data?.loop && from && to && Math.abs(from.position.x - to.position.x) < 1) {
+      const fromTop = from.position.y;
+      const toTop = to.position.y;
+      const fromBottom = fromTop + (from.measured.height ?? 0);
+      const toBottom = toTop + (to.measured.height ?? 0);
+      if (toTop - fromBottom > 34) return fromBottom + 22;
+      if (fromTop - toBottom > 34) return fromTop - 22;
+    }
     let top = Math.min(sourceY, targetY);
     let bottom = Math.max(sourceY, targetY);
     let obstructed = false;
@@ -65,8 +75,9 @@ function RouteEdge(props: EdgeProps<WorkflowEdge>) {
     return obstructed ? top - clearance : null;
   });
   // ponytail: use the space beside each port. Switch to obstacle routing if steps are packed without side clearance.
-  const out = sourceX + (data?.loop ? 18 : Math.min(gap / 3, 9 + (data?.output ?? 0) * 8));
-  const into = targetX - (data?.loop ? 18 : Math.min(gap / 3, 9));
+  const outputOffset = 9 + (data?.output ?? 0) * 8;
+  const out = sourceX + (data?.loop ? 18 : Math.min(gap < 1 ? 42 : gap / 3, outputOffset));
+  const into = targetX - (data?.loop ? 18 : gap < 1 ? 14 : Math.min(gap / 3, 9));
   const [path, x, y] = laneY === null
     ? getSmoothStepPath({ ...props, borderRadius: 12, offset: gap > 0 ? Math.min(20, gap / 3) : 24 })
     : [`M ${sourceX} ${sourceY} H ${out} V ${laneY} H ${into} V ${targetY} H ${targetX}`, (out + into) / 2, laneY];

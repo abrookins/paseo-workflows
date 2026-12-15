@@ -6,7 +6,7 @@ import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, listRunHistory, li
 import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring";
 import { runOptionsSchema, runSummarySchema, type RunOptions } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
-import { draftWorkflowSchema, exampleWorkflow } from "./shared/workflow";
+import { draftWorkflowSchema, exampleWorkflow, workflowLayoutSchema } from "./shared/workflow";
 import { apiKey, openai, verifyOpenAIFile } from "./server/openai";
 import { scrub } from "./server/evidence";
 import { compileInputSchema } from "./server/inputs";
@@ -152,10 +152,10 @@ export default function contribute(server: PluginServerContext) {
   const create = defineAgentTool({
     name: "workflows_create",
     description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End. For typed run inputs, declare properties and required in an OpenAPI 3.1 object inputSchema and reference them as {{input.name}}.",
-    input: z.object({ workflow: draftWorkflowSchema }),
-    async execute({ workflow }) {
+    input: z.object({ workflow: draftWorkflowSchema, layout: workflowLayoutSchema.optional() }),
+    async execute({ workflow, layout }) {
       await definitions();
-      const saved = store.saveDefinition(arrangeWorkflow(workflow, true), null);
+      const saved = store.saveDefinition(arrangeWorkflow(workflow, !layout, layout), null);
       const result = describe(saved.id);
       return {
         text: `Saved workflow "${saved.title}". Review it in Paseo with ${result.openCommand}.`,
@@ -166,21 +166,23 @@ export default function contribute(server: PluginServerContext) {
   const update = defineAgentTool({
     name: "workflows_update",
     description: "Update a saved workflow in place. Read workflows_get first, preserve the workflow and step IDs, and pass the revision you read.",
-    input: z.object({ workflow: draftWorkflowSchema, revision: z.string().regex(/^[a-f0-9]{64}$/) }),
-    async execute({ workflow, revision }) {
+    input: z.object({ workflow: draftWorkflowSchema, revision: z.string().regex(/^[a-f0-9]{64}$/), layout: workflowLayoutSchema.optional() }),
+    async execute({ workflow, revision, layout }) {
       await definitions();
-      store.updateDefinition(arrangeWorkflow(workflow, true), revision);
+      store.updateDefinition(arrangeWorkflow(workflow, !layout, layout), revision);
       return { structuredContent: describe(workflow.id) };
     },
   });
   const preview = defineAgentTool({
     name: "workflows_preview",
-    description: "Preflight a draft or saved workflow without saving or running it. Returns arranged steps, a Mermaid diagram, and optionally a simulation using supplied outcome IDs, turns, and checkpoint answers. Simulation sends no agent messages and calls no model.",
-    input: z.object({ workflowId: workflowId.optional(), workflow: draftWorkflowSchema.optional(), simulation: simulationSchema.optional() }),
+    description: "Preflight a draft or saved workflow without saving or running it. Use layout compact to preview rejoining branches in separate rows. Set primaryOutcome on a decision to choose its main route. Returns arranged steps, a Mermaid diagram, and optionally a simulation. Simulation sends no agent messages and calls no model.",
+    input: z.object({ workflowId: workflowId.optional(), workflow: draftWorkflowSchema.optional(), simulation: simulationSchema.optional(),
+      layout: workflowLayoutSchema.optional() }),
     async execute(input) {
       if (Boolean(input.workflow) === Boolean(input.workflowId)) throw new Error("Supply a draft or a saved workflow ID.");
       await definitions();
-      const workflow = input.workflow ? arrangeWorkflow(input.workflow, true) : store.definition(input.workflowId!).workflow;
+      const saved = input.workflow ? undefined : store.definition(input.workflowId!).workflow;
+      const workflow = !input.layout && saved ? saved : arrangeWorkflow(input.workflow ?? saved!, !input.layout, input.layout);
       const diagnostics = preflight(workflow, input.simulation?.stepId);
       try {
         compileInputSchema(workflow.inputSchema);

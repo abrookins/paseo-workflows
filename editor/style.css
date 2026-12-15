@@ -61,7 +61,7 @@ h1 { margin-top: 4px; font-size: 23px; font-weight: 680; letter-spacing: -0.04em
   position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; justify-content: flex-start; padding: 17px 19px;
   pointer-events: none;
 }
-.tools-buttons { pointer-events: auto; }
+.tools-buttons { pointer-events: auto; flex-wrap: wrap; }
 .add-menu { position: relative; }
 .add-menu summary { list-style: none; }
 .add-menu summary::-webkit-details-marker { display: none; }

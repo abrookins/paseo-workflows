@@ -126,6 +126,12 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
             id: newId(), label: "New outcome", target: null,
           }] })}>+ Outcome</button>}
       </div>
+      {step.kind === "decision" && <label className="field">Primary route for compact layout
+        <select value={step.primaryOutcome ?? ""} onChange={(event) => update({ ...step, primaryOutcome: event.target.value || undefined })}>
+          <option value="">Automatic</option>
+          {step.outcomes.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+        </select>
+      </label>}
       {links.map(({ id, label, target }) => <div className="route" key={id}>
         {step.kind !== "decision" && label && <div className="route-title">{label}</div>}
         {step.kind === "decision" && <div className="route-title">
@@ -134,7 +140,8 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
             onChange={(e) => update({ ...step, outcomes: step.outcomes.map((route) =>
               route.id === id ? { ...route, label: e.target.value } : route) })} />
           <button className="icon-button" type="button" disabled={links.length <= 2} aria-label={`Remove ${label} outcome`}
-            onClick={() => update({ ...step, outcomes: step.outcomes.filter((route) => route.id !== id) })}>×</button>
+            onClick={() => update({ ...step, primaryOutcome: step.primaryOutcome === id ? undefined : step.primaryOutcome,
+              outcomes: step.outcomes.filter((route) => route.id !== id) })}>×</button>
         </div>}
         {step.kind === "decision" && <input aria-label={`When to choose ${label}`} placeholder="When to choose this outcome"
           value={step.outcomes.find((route) => route.id === id)?.description ?? ""} maxLength={500}

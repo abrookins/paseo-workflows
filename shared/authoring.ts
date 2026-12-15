@@ -1,11 +1,14 @@
-import { loopRoutes, routes, workflowSchema, type InputValue, type InputValues, type Step, type Workflow, type draftWorkflowSchema } from "./workflow.ts";
+import { loopRoutes, routes, workflowSchema, type InputValue, type InputValues, type Step, type Workflow, type WorkflowLayout, type draftWorkflowSchema } from "./workflow.ts";
 import { inputFields, inputText } from "./inputs.ts";
 import type { z } from "zod";
 
 export type WorkflowDraft = z.output<typeof draftWorkflowSchema>;
 export type Diagnostic = { stepId?: string; severity: "error" | "warning"; message: string };
 
-export function arrangeWorkflow(draft: WorkflowDraft, preserve = false): Workflow {
+const columnWidth = 285;
+const layoutHeight = (step: Step) => Math.max(155, (routes(step).length + 1) * 30) + 70;
+
+export function arrangeWorkflow(draft: WorkflowDraft, preserve = false, layout: WorkflowLayout = "layered"): Workflow {
   const workflow = workflowSchema.parse({
     ...draft, steps: draft.steps.map((step) => ({ ...step, position: step.position ?? { x: 0, y: 0 } })),
   });
@@ -27,16 +30,19 @@ export function arrangeWorkflow(draft: WorkflowDraft, preserve = false): Workflo
     return value;
   }
 
-  const height = (step: Step) => Math.max(155, (routes(step).length + 1) * 30) + 70;
+  if (layout === "compact" && !preserve) {
+    const compact = compactLayout(workflow, loops, rank);
+    if (compact) return compact;
+  }
   const occupied = preserve ? workflow.steps.filter((_, index) => draft.steps[index].position) : [];
   const place = (step: Step, index: number) => {
     if (preserve && draft.steps[index].position) return step;
-    const x = rank(step.id) * 285;
+    const x = rank(step.id) * columnWidth;
     let y = step.kind === "retry" ? 240 : 0;
     for (const other of [...occupied].sort((a, b) => a.position.y - b.position.y)) {
       if (Math.abs(x - other.position.x) >= 235) continue;
-      if (y + height(step) > other.position.y && y < other.position.y + height(other)) {
-        y = other.position.y + height(other);
+      if (y + layoutHeight(step) > other.position.y && y < other.position.y + layoutHeight(other)) {
+        y = other.position.y + layoutHeight(other);
       }
     }
     const placed = { ...step, position: { x, y } };
@@ -44,6 +50,93 @@ export function arrangeWorkflow(draft: WorkflowDraft, preserve = false): Workflo
     return placed;
   };
   return { ...workflow, steps: workflow.steps.map(place) };
+}
+
+function compactLayout(workflow: Workflow, loops: Set<string>, rank: (id: string) => number): Workflow | undefined {
+  const steps = new Map(workflow.steps.map((step) => [step.id, step]));
+  const forward = (step: Step) => routes(step).flatMap(({ id, target }) =>
+    target && !loops.has(`${step.id}/${id}`) ? [{ id, step: steps.get(target)! }] : []);
+  const distances = (root: Step) => {
+    const distance = new Map([[root.id, 0]]);
+    const pending = [root];
+    for (const step of pending) {
+      for (const { step: next } of forward(step)) {
+        if (next.kind === "end" || distance.has(next.id)) continue;
+        distance.set(next.id, distance.get(step.id)! + 1);
+        pending.push(next);
+      }
+    }
+    return distance;
+  };
+
+  const spine: Step[] = [];
+  let current: Step | undefined = workflow.steps.find(({ kind }) => kind === "start");
+  while (current) {
+    spine.push(current);
+    const choices = forward(current);
+    const preferred = current.kind === "decision" ? current.primaryOutcome : undefined;
+    const picked = choices.find(({ id }) => id === preferred);
+    const continuations = choices.filter(({ step }) => step.kind !== "end" && step.kind !== "retry");
+    if (picked || continuations.length <= 1) {
+      current = (picked ?? continuations[0] ?? choices[0])?.step;
+      continue;
+    }
+    const reach = continuations.map(({ step }) => distances(step));
+    const joins = [...reach[0].keys()].filter((id) => reach.every((path) => path.has(id)));
+    const join = joins.sort((a, b) => rank(a) - rank(b))[0];
+    current = join ? continuations.reduce((best, candidate, index) =>
+      reach[index].get(join)! < reach[continuations.indexOf(best)].get(join)! ? candidate : best).step
+      : continuations[0].step;
+  }
+
+  const mainColumn = new Map(spine.map(({ id }, index) => [id, index]));
+  const position = new Map(spine.map(({ id }, index) => [id, { x: index, y: 0 }]));
+  const occupied = new Set(spine.map((_, index) => `${index}/0`));
+  const rowHeight = Math.max(240, ...workflow.steps.map(layoutHeight));
+  for (const [start, source] of spine.entries()) {
+    const branches = forward(source).sort((a, b) => Number(b.step.kind === "retry") - Number(a.step.kind === "retry"));
+    for (const { step: root } of branches) {
+      if (position.has(root.id)) continue;
+      const branch = new Map([[root.id, root]]);
+      const pending = [root];
+      let join = spine.length;
+      for (const step of pending) {
+        for (const { step: next } of forward(step)) {
+          const column = mainColumn.get(next.id);
+          if (column !== undefined) join = Math.min(join, column);
+          if (position.has(next.id) || branch.has(next.id)) continue;
+          branch.set(next.id, next);
+          pending.push(next);
+        }
+      }
+      const limit = Math.max(start, join - 1);
+      const used = new Map<number, number>();
+      const cells = [...branch.values()].sort((a, b) => rank(a.id) - rank(b.id)).map((step) => {
+        const x = Math.min(limit, start + rank(step.id) - rank(root.id));
+        const level = used.get(x) ?? 0;
+        used.set(x, level + 1);
+        return { id: step.id, x, level };
+      });
+      let offset = 1;
+      let direction = 1;
+      while (cells.some(({ x, level }) => occupied.has(`${x}/${direction * (offset + level)}`))) {
+        if (direction < 0) offset++;
+        direction *= -1;
+      }
+      for (const { id, x, level } of cells) {
+        const y = direction * (offset + level);
+        occupied.add(`${x}/${y}`);
+        position.set(id, { x, y });
+      }
+    }
+  }
+  // ponytail: use layered layout for cross-branch dependencies or disconnected drafts that need a global ordering.
+  if (position.size !== workflow.steps.length || workflow.steps.some((step) =>
+    forward(step).some(({ step: next }) => position.get(next.id)!.x < position.get(step.id)!.x))) return;
+  return { ...workflow, steps: workflow.steps.map((step) => {
+    const { x, y } = position.get(step.id)!;
+    return { ...step, position: { x: x * columnWidth, y: y * rowHeight } };
+  }) };
 }
 
 const variable = /\{\{\s*(input\.[\w-]+|step\.[\w-]+\.[\w-]+)\s*\}\}/g;
