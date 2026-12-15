@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { defaultRetryMessage, editableKinds, fieldName, retryLimit, routes, stepTypes, type ResultStep, type Step, type StepKind, type Workflow } from "../shared/workflow";
 import type { SchemaDraft } from "./edit-history";
 
@@ -13,7 +14,7 @@ const descriptions: Record<StepKind, string> = {
 };
 
 export function Inspector({ workflow, step, update, connect, add, newId, remove, defaults, rename, setInputs, schemaText, schemaError, editInputSchema,
-  outputSchemaDraft, editOutputSchema, close }: {
+  outputSchemaDraft, editOutputSchema, close, children }: {
   workflow: Workflow;
   step?: Step;
   update: (step: Step, group?: HTMLElement) => void;
@@ -30,6 +31,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
   outputSchemaDraft?: SchemaDraft;
   editOutputSchema: (step: ResultStep, text: string, group: HTMLElement) => void;
   close: () => void;
+  children?: ReactNode;
 }) {
   if (!step) return <>
     <div className="inspector-head">
@@ -69,6 +71,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
         {schemaError && <p className="run-error" role="alert">{schemaError}</p>}
       </details>
     </div>
+    {children}
   </>;
 
   const type = stepTypes[step.kind];

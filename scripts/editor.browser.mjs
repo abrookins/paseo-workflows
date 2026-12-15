@@ -4,6 +4,46 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 import { createWorkflow, stepTypes } from "../shared/workflow.ts";
 
+test("round-trips workflow JSON into a new draft", { timeout: 15000 }, async (t) => {
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 440, height: 900 }, colorScheme: "dark" });
+  await page.route("https://workflow.test/", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const settings = page.getByRole("button", { name: "Workflow settings" });
+  const transfer = page.getByText("Import and export", { exact: true });
+  const json = page.getByRole("textbox", { name: "Workflow JSON" });
+  const importJson = page.getByRole("button", { name: "Import JSON", exact: true });
+  await settings.click();
+  await transfer.click();
+  await page.getByRole("button", { name: "Export JSON", exact: true }).click();
+  const exported = await json.inputValue();
+  const original = JSON.parse(exported);
+  assert.equal(await json.evaluate((field) => field.selectionEnd), exported.length);
+  assert.equal(await importJson.count(), 0);
+
+  const workflows = page.getByRole("combobox", { name: "Open workflow" });
+  await workflows.selectOption("new");
+  const draftId = await workflows.inputValue();
+  assert.notEqual(draftId, original.id);
+  await transfer.click();
+  await json.fill("{");
+  await importJson.click();
+  await page.getByRole("alert").getByText("Paste valid workflow JSON.").waitFor();
+  await json.fill(exported);
+  await importJson.click();
+  await page.getByRole("heading", { name: original.title, exact: true }).first().waitFor();
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.getByRole("heading", { name: "Untitled workflow", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Redo", exact: true }).click();
+  await page.getByRole("button", { name: "Save workflow", exact: true }).click();
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem("paseo-workflows-preview")));
+  assert.deepEqual(saved.find(({ id }) => id === original.id), original);
+  assert.deepEqual(saved.find(({ id }) => id === draftId), { ...original, id: draftId });
+});
+
 test("scrubs the recorded graph and inspects matching turn inputs and outputs", { timeout: 18000 }, async (t) => {
   const workflow = createWorkflow("timeline", "Timeline");
   workflow.inputs = [{ name: "pr", label: "Pull request" }];

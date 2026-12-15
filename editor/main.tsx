@@ -33,6 +33,7 @@ function App() {
   const [deletion, setDeletion] = useState<"idle" | "pending" | "done">("idle");
   const [deleteError, setDeleteError] = useState("");
   const deleteDialog = useRef<HTMLDialogElement>(null);
+  const workflowJson = useRef<HTMLTextAreaElement>(null);
   const [preferredAgent, setPreferredAgent] = useState<string>();
   const [arrangement, setArrangement] = useState(0);
 
@@ -179,8 +180,7 @@ function App() {
     select(id);
   }
 
-  function saveWorkflow() {
-    if (pendingSave.current) return;
+  function validatedWorkflow() {
     const schemaError = schemaDraft?.error ?? workflow.steps.flatMap(({ id, title }) => {
       const error = history.current.outputSchemaDrafts?.[id]?.error;
       return error ? [`"${title}" output schema. ${error}`] : [];
@@ -194,14 +194,21 @@ function App() {
       setNotice("Give this workflow a name and check its connections.");
       return;
     }
+    return result.data;
+  }
+
+  function saveWorkflow() {
+    if (pendingSave.current) return;
+    const definition = validatedWorkflow();
+    if (!definition) return;
     dispatchEdit({ type: "endGroup" });
     if (embedded) {
       pendingSave.current = history.current;
       setSavingDraft(history.current);
-      window.parent.postMessage({ type: "workflow.save", workflow: result.data }, "*");
+      window.parent.postMessage({ type: "workflow.save", workflow: definition }, "*");
       return;
     }
-    const saved = upsert(loadStandalone(), result.data);
+    const saved = upsert(loadStandalone(), definition);
     try {
       localStorage.setItem(storageKey, JSON.stringify(saved));
       setList(saved);
@@ -210,6 +217,34 @@ function App() {
     } catch {
       setSave("error");
       setNotice("The browser could not save this workflow.");
+    }
+  }
+
+  function exportWorkflow() {
+    const definition = validatedWorkflow();
+    const field = workflowJson.current;
+    if (!definition || !field) return;
+    setNotice("");
+    field.value = JSON.stringify(definition, null, 2);
+    field.focus();
+    field.select();
+  }
+
+  const canImport = embedded ? savedTitle === null : !list.some(({ id }) => id === workflow.id);
+  function importWorkflow() {
+    if (!canImport || pendingSave.current || !workflowJson.current) return;
+    try {
+      const result = workflowSchema.safeParse(JSON.parse(workflowJson.current.value));
+      if (!result.success || !result.data.title.trim()) {
+        setNotice("Paste a workflow definition with a name, steps, and valid connections.");
+        return;
+      }
+      editDraft(() => ({ workflow: { ...result.data, id: workflow.id } }));
+      workflowJson.current.value = "";
+      setSelected(null);
+      setArrangement((value) => value + 1);
+    } catch {
+      setNotice("Paste valid workflow JSON.");
     }
   }
 
@@ -342,7 +377,18 @@ function App() {
             schemaText={schemaDraftText(history.current)}
             schemaError={schemaDraft?.error} editInputSchema={editInputSchema}
             outputSchemaDraft={selected ? history.current.outputSchemaDrafts?.[selected] : undefined} editOutputSchema={editOutputSchema}
-            close={() => setMode("closed")} />}
+            close={() => setMode("closed")}>
+            <details className="section" key={workflow.id}>
+              <summary>Import and export</summary>
+              <label className="field">Workflow JSON<textarea ref={workflowJson} rows={7} spellCheck={false}
+                readOnly={!canImport} /></label>
+              <div className="outcome-buttons">
+                <button type="button" className="button small" onClick={exportWorkflow}>Export JSON</button>
+                {canImport && <button type="button" className="button small" disabled={saving} onClick={importWorkflow}>Import JSON</button>}
+              </div>
+              {!canImport && <p className="help">To import JSON, open New workflow.</p>}
+            </details>
+          </Inspector>}
       </aside>}
     </div>}
     <dialog ref={deleteDialog} className="confirmation" aria-labelledby="delete-heading" onCancel={(event) => {
