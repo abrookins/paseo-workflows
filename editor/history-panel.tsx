@@ -150,7 +150,8 @@ function EventLog({ log }: { log: Log }) {
         </ol>
       </section>
       <div className="history-details">
-        {event && <EventDetails key={event.id ?? index} event={event} log={log} stepTitle={stepTitle} />}
+        {event && <EventDetails key={event.id ?? index} event={event} log={log} stepTitle={stepTitle}
+          selectEvent={(item) => setIndex(log.events.indexOf(item))} />}
         <section className="history-event" aria-label="Workflow inputs">
           <h3>Workflow inputs</h3>
           {Object.keys(log.inputs ?? {}).length
@@ -183,13 +184,17 @@ function Values({ values }: { values: InputValues }) {
   </dl>;
 }
 
-function EventDetails({ event, log, stepTitle }: { event: RunEvent; log: Log; stepTitle: (id?: string) => string }) {
+function EventDetails({ event, log, stepTitle, selectEvent }: {
+  event: RunEvent; log: Log; stepTitle: (id?: string) => string; selectEvent: (event: RunEvent) => void;
+}) {
   const related = log.events.filter((item) => event.messageId ? item.messageId === event.messageId
     : event.turnId && item.turnId === event.turnId && item.stepId === event.stepId);
   const bindings = event.bindings ?? related.find((item) => item.bindings)?.bindings;
   const prompt = event.prompt ?? event.judgment?.decision.prompt ?? related.find((item) => item.prompt)?.prompt;
   const output = event.outputs || event.answer ? event : related.findLast((item) => item.outputs || item.answer);
-  const completedTurn = [event, ...related].find(({ text }) => text === "Agent turn completed.")?.turnId;
+  const completed = related.find(({ text }) => text === "Agent turn completed.");
+  const sent = event.messageId && related.find((item) => !item.turnId && item.prompt);
+  const completedTurn = completed?.turnId;
   const priorEvidence = completedTurn && log.events.find(({ turnId, judgment }) => turnId === completedTurn && judgment)?.judgment?.evidence;
   const answer = output?.answer ?? (priorEvidence ? savedAnswer(priorEvidence) : undefined);
   return <section className="history-event" aria-label="Selected event">
@@ -203,8 +208,13 @@ function EventDetails({ event, log, stepTitle }: { event: RunEvent; log: Log; st
     </dl>
     {bindings && <><h3>Template values</h3><Values values={bindings} /></>}
     {output?.outputs && <><h3>Step outputs</h3><Values values={output.outputs} /></>}
-    {prompt && <details><summary>Resolved prompt</summary><pre>{prompt}</pre></details>}
-    {answer && <details><summary>Agent response</summary><pre>{answer}</pre></details>}
+    {sent && completed && (event === sent || event === completed) && <div>
+      <button type="button" className="button small" onClick={() => selectEvent(event === sent ? completed : sent)}>
+        {event === sent ? "Go to agent reply" : "Go to sent prompt"}
+      </button>
+    </div>}
+    {prompt && <details open={event === sent}><summary>Resolved prompt</summary><pre>{prompt}</pre></details>}
+    {answer && <details open={event === completed}><summary>Agent response</summary><pre>{answer}</pre></details>}
     {event.judgment && event.id && <DecisionReview eventId={event.id} runId={log.id} agentId={log.agentId}
       prompt={event.judgment.decision.prompt} evidence={event.judgment.evidence} />}
     {(event.id || event.messageId) && <details>

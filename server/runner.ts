@@ -16,7 +16,7 @@ export interface AgentPort {
 }
 
 type EventDetails = Omit<RunEvent, "id" | "time" | "text">;
-type PromptRecord = Pick<RunEvent, "prompt" | "bindings">;
+type PromptRecord = Pick<RunEvent, "bindings"> & { prompt: string };
 type RunStore = Pick<Store, "get" | "put" | "archive">;
 
 export class Runner {
@@ -300,10 +300,12 @@ export class Runner {
     turn?: Turn, recordRetry?: (messageId: string) => void) {
     if (!await this.stillOwnsTurn(run, agent, turn)) return;
     const messageId = randomUUID();
+    const stepTitle = run.workflow.steps.find(({ id }) => id === run.stepId)?.title.trim() || run.stepId;
+    const heading = `${run.title} · ${stepTitle}\n\n`;
     recordRetry?.(messageId);
-    this.wait(run, next, null, messageId, record);
+    this.wait(run, next, null, messageId, { ...record, prompt: redactForRun(run)(heading) + record.prompt });
     try {
-      await agent.send(text, messageId);
+      await agent.send(heading + text, messageId);
     } catch {
       const live = this.get(run.agentId);
       if (live?.id === run.id && live.status === "waiting" && live.messageId === messageId) {

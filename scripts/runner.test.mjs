@@ -59,8 +59,10 @@ test("judges a completed turn, retries with corrections, and stops on Pass", asy
   const f = fixture(t);
   assert.equal((await f.start()).status, "waiting");
   assert.equal(f.messages.length, 1);
+  assert.match(f.messages[0].text, /^Continue the experiment · Work the task\n\nRun the next experiment/);
+  assert.equal(f.runner.get(agentId).events.at(-1).prompt, f.messages[0].text);
   assert.equal((await f.complete("t1", "I will run it later.")).status, "waiting");
-  assert.equal(f.messages[1].text, "Run the experiment and report the result.");
+  assert.equal(f.messages[1].text, "Continue the experiment · Work the task\n\nRun the experiment and report the result.");
   const result = await f.complete("t2", "MEASURED_RESULT: 12 of 12.");
   assert.equal(result.status, "completed");
   assert.deepEqual(result.retries, { retry: 1 });
@@ -149,7 +151,7 @@ test("validates OpenAPI input schemas and keeps JSON values through execution an
 
   const inputs = { pr: 123, publish: false, options: { depth: null, paths: ["src"], token: "typed-fixture-token" } };
   const run = await f.start({ inputs });
-  assert.equal(f.messages[0].text, `Review 123. Publish false. Options ${JSON.stringify(inputs.options)}. Note .`);
+  assert.equal(f.messages[0].text, `Continue the experiment · Work the task\n\nReview 123. Publish false. Options ${JSON.stringify(inputs.options)}. Note .`);
   await f.complete("typed", "MEASURED_RESULT typed-fixture-token");
   const log = new Store(f.directory).historyLog(f.workflow.id, agentId, run.id);
   assert.deepEqual(log.inputs, { ...inputs, options: { ...inputs.options, token: "[redacted]" } });
@@ -198,14 +200,14 @@ test("uses configured text when corrections are off or fail", async (t) => {
   retry.message = "My exact instructions.";
   const first = await f.start();
   await f.complete("t1", "Plan only");
-  assert.equal(f.messages.at(-1).text, retry.message);
+  assert.equal(f.messages.at(-1).text, `Continue the experiment · Work the task\n\n${retry.message}`);
   assert.equal(calls, 0);
   f.runner.stop(agentId, first.id);
   retry.corrections = true;
   await f.start();
   await f.complete("t2", "Plan only");
   assert.equal(calls, 1);
-  assert.equal(f.messages.at(-1).text, retry.message);
+  assert.equal(f.messages.at(-1).text, `Continue the experiment · Work the task\n\n${retry.message}`);
 });
 
 test("drops duplicate events and pauses if a newer turn starts during judging", async (t) => {
@@ -300,7 +302,7 @@ test("archives checkpoint history with the captured inputs and outputs", async (
   const attempts = await Promise.allSettled([runner.answerCheckpoint(answer, f.agent), runner.answerCheckpoint(answer, f.agent)]);
   assert.equal(attempts.filter(({ status }) => status === "fulfilled").length, 1);
   assert.equal(f.messages.length, 2);
-  assert.equal(f.messages[1].text, "Publish abc123. User note Proceed.");
+  assert.equal(f.messages[1].text, "Continue the experiment · Publish\n\nPublish abc123. User note Proceed.");
   assert.equal(runner.get(agentId).id, started.id);
   assert.equal(runner.get(agentId).events.find(({ checkpoint }) => checkpoint).checkpoint.response, "Proceed");
   assert.equal(runner.get(agentId).events.at(-1).prompt, f.messages[1].text);

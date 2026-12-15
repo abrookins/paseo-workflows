@@ -17,6 +17,9 @@ test("scrubs the recorded graph and inspects matching turn inputs and outputs", 
       bindings: { "input.pr": "#2923" } },
     { time, stepId: "agent", messageId: "message", turnId: "turn", text: "Agent turn completed.",
       outputs: { head: "abc123" }, answer: "I reviewed abc123.", nextStepId: "decision" },
+    { time, stepId: "agent", messageId: "retry-message", text: "Sent instructions.", prompt: "Review again." },
+    { time, stepId: "agent", messageId: "retry-message", turnId: "retry-turn", text: "Agent turn completed.",
+      answer: "I reviewed the newer revision." },
     { time, stepId: "end", text: "Workflow complete." },
   ];
   const steps = workflow.steps.map(({ id, title }) => ({ id, title }));
@@ -53,10 +56,13 @@ test("scrubs the recorded graph and inspects matching turn inputs and outputs", 
   await frame.getByTestId("rf__node-agent").locator(".step-card.selected").waitFor();
   await inspect.getByRole("heading", { name: "Template values" }).waitFor();
   await inspect.getByText("abc123", { exact: true }).waitFor();
-  await inspect.getByText("Resolved prompt", { exact: true }).click();
   await inspect.getByText("Review #2923.", { exact: true }).waitFor();
-  await inspect.getByText("Agent response", { exact: true }).click();
+  await inspect.getByRole("button", { name: "Go to agent reply" }).click();
+  await inspect.getByRole("heading", { name: "Agent turn completed." }).waitFor();
   await inspect.getByText("I reviewed abc123.", { exact: true }).waitFor();
+  assert.equal(await inspect.getByText("I reviewed the newer revision.", { exact: true }).count(), 0);
+  await inspect.getByRole("button", { name: "Go to sent prompt" }).click();
+  await inspect.getByText("Review #2923.", { exact: true }).waitFor();
   await page.setViewportSize({ width: 440, height: 940 });
   const position = await frame.getByRole("region", { name: "Recorded workflow graph" }).evaluate(async (canvas) => {
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
