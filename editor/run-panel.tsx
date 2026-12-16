@@ -64,6 +64,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
   const invalid = preflight(workflow, stepId).find(({ severity }) => severity === "error");
   const fields = inputFields(workflow);
   const { inputs, missing, error: inputError } = readInputFields(fields, inputDraft, Boolean(workflow.inputSchema));
+  const stepTitle = (id?: string) => id ? workflow.steps.find((step) => step.id === id)?.title || id : "Workflow";
   return <>
     <div className="inspector-head">
       <div><span className="eyebrow">WORKFLOW</span><h2>Run workflow</h2></div>
@@ -143,7 +144,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
         send({ type: "run.retry-decision", agentId, runId: active.id, ...active.decisionRetry });
       }}>Retry decision</button>}
       <ol className="run-history" aria-live="polite">
-        {active.events.map((entry, index) => <li key={index}>{entry.text}</li>)}
+        {active.events.map((entry, index) => <li key={index}><strong>{stepTitle(entry.stepId)}</strong> · {entry.text}</li>)}
       </ol>
     </div>}
   </>;

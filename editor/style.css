@@ -196,6 +196,7 @@ input::placeholder, textarea::placeholder { color: var(--faint); opacity: 1; }
 .switch { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 650; }
 .switch input { accent-color: #9be5c6; }
 .run-history { display: grid; gap: 9px; margin: 0; padding-left: 19px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.run-history strong { color: #e8edf3; font-weight: 600; }
 .run-error { color: #f5a4a4; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .run-status { border: 1px solid var(--line); padding: 4px 8px; border-radius: 6px; color: var(--muted); font-size: 11px; text-transform: capitalize; }
 .run-status.completed, .run-status.judging { color: var(--accent); }
