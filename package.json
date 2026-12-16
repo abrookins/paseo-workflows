@@ -20,7 +20,8 @@
     "test": "node --test scripts/*.test.mjs",
     "test:editor": "npm run build && node --test scripts/editor.browser.mjs",
     "test:live": "node --test scripts/openai.live.mjs",
-    "test:paseo": "npm run build && node --test --test-force-exit scripts/paseo.live.mjs"
+    "test:paseo": "npm run build && node --test --test-force-exit scripts/paseo.live.mjs",
+    "test:foreach": "npm run build && node --test --test-force-exit scripts/foreach.live.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.3",

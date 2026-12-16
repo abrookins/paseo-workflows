@@ -123,7 +123,9 @@ export default function contribute(server: PluginServerContext) {
   async function start(options: RunOptions, paseo: Paseo) {
     const definition = (await definitions()).find(({ id }) => id === options.workflowId);
     if (!definition) throw new Error("Save the workflow before running it.");
-    await loadCredentials();
+    // A run needs the judge only when it can reach a Decision before its next checkpoint.
+    const entry = options.stepId ?? definition.steps.find(({ kind }) => kind === "start")?.id ?? null;
+    if (reachesDecision(definition, entry)) await loadCredentials();
     return summarize(await runner.start(definition, options, agentPort(paseo, options.agentId)));
   }
 
