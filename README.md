@@ -22,13 +22,13 @@ Open the plugin’s **OpenAI** settings in Paseo. Enter the path to a `.env` fil
 
 ## Repeat steps for each item
 
-A **For each** step repeats the steps on its **Each item** route once for every item in a list, in order. Connect the last repeated step back to the For each step, and connect **Done** to the step that runs after the list is finished.
+A **Loop** step repeats the steps on its **Each item** route once for every item in a list, in order. Connect the last repeated step back to the Loop step, and connect **Done** to the step that runs after the list is finished.
 
 Set **List to repeat over** to a run input such as `input.services` or to an earlier step’s result such as `step.find.services`. The value can be a list, or text with one item per line. Reference the current item as `{{step.<id>.item}}`, with `{{step.<id>.index}}` and `{{step.<id>.total}}` for progress.
 
-A Checkpoint among the repeated steps asks for one approval per item. Route **Decline** back to the For each step to skip that item and continue. Results, approvals and retries from one item are cleared before the next item starts. A run repeats over at most 100 items.
+A Checkpoint among the repeated steps asks for one approval per item. Route **Decline** back to the Loop step to skip that item and continue. Results, approvals and retries from one item are cleared before the next item starts. A run repeats over at most 100 items.
 
-Turn on **Run items in parallel** to give each item its own child agent. Connect **Each item** to one Delegate step that routes back to the For each step, and set **Items at once** from 1 to 20. A failed item is retried up to the Delegate’s retry limit and does not stop the other items. When the list is finished, `{{step.<id>.results}}` holds one entry per item with its `value`, `status` and the Delegate’s results. Repeat over that list with a second For each step to approve the items one by one, reading fields such as `{{step.<id>.item.value}}`.
+Turn on **Run items in parallel** to give each item its own child agent. Connect **Each item** to one Delegate step that routes back to the Loop step, and set **Items at once** from 1 to 20. A failed item is retried up to the Delegate’s retry limit and does not stop the other items. When the list is finished, `{{step.<id>.results}}` holds one entry per item with its `value`, `status` and the Delegate’s results. Repeat over that list with a second Loop step to approve the items one by one, reading fields such as `{{step.<id>.item.value}}`.
 
 Enter `/workflow-run <workflow name>` in the session to start from a specific step or use **Start silently**. A silent start waits for the next turn when the agent is idle.
 

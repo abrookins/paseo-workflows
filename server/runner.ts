@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { canRetryDecision, isRunning, type ApprovalReceipt, type checkpointReplySchema, type retryDecisionSchema, type DelegatedTask, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
 import { preflight, renderText } from "../shared/authoring.ts";
 import { inputText } from "../shared/inputs.ts";
-import { defaultConcurrency, defaultRetryMessage, delegateKey, delegateStepId, loopBody, maxLoopItems, retryLimit, waitsForTurnOnEntry, type ForeachStep, type InputValue, type Step, type Workflow } from "../shared/workflow.ts";
+import { defaultConcurrency, defaultRetryMessage, delegateKey, delegateStepId, loopBody, maxLoopItems, retryLimit, waitsForTurnOnEntry, type LoopStep, type InputValue, type Step, type Workflow } from "../shared/workflow.ts";
 import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyValues, initialObjective, scrub, type Turn } from "./evidence.ts";
 import { validateCheckpointInputs, validateInputs, validateStepSchemas } from "./inputs.ts";
 import { readOutputs, withOutputs } from "./outputs.ts";
@@ -271,7 +271,7 @@ export class Runner {
   private awaitingDelegates(run: StoredRun) {
     const step = run.workflow.steps.find(({ id }) => id === run.stepId);
     if (step?.kind === "await") return step.delegates;
-    return step?.kind === "foreach" && step.parallel && step.each ? [step.each] : undefined;
+    return step?.kind === "loop" && step.parallel && step.each ? [step.each] : undefined;
   }
 
   private async launchDelegate(run: StoredRun, step: Extract<Step, { kind: "delegate" }>, agent: AgentPort, attempt: number, signal: AbortSignal,
@@ -300,7 +300,7 @@ export class Runner {
   }
 
   /** Gives the next item a clean slate, so one item's approval, results or retries never carry over to another. */
-  private async resetLoopBody(run: StoredRun, loop: ForeachStep, agent: AgentPort) {
+  private async resetLoopBody(run: StoredRun, loop: LoopStep, agent: AgentPort) {
     const { body } = loopBody(run.workflow, loop);
     const running = Object.entries(this.get(run.agentId)?.delegates ?? {})
       .filter(([key, task]) => body.has(delegateStepId(key)) && task.status === "running");
@@ -315,7 +315,7 @@ export class Runner {
   }
 
   /** Starts one child agent per item, a few at a time. Returns true once every item has completed or run out of retries. */
-  private async runParallel(run: StoredRun, loop: ForeachStep, agent: AgentPort, signal: AbortSignal, turn?: Turn) {
+  private async runParallel(run: StoredRun, loop: LoopStep, agent: AgentPort, signal: AbortSignal, turn?: Turn) {
     const delegate = run.workflow.steps.find(({ id }) => id === loop.each);
     if (delegate?.kind !== "delegate") throw new Error(`"${loop.title}" needs a Delegate step to run in parallel.`);
     const limit = loop.concurrency ?? defaultConcurrency;
@@ -407,7 +407,7 @@ export class Runner {
             this.save(run, "Waiting for your decision.", rendered.record);
             return;
           }
-          case "foreach": {
+          case "loop": {
             if (step.parallel) {
               if (!await this.runParallel(run, step, agent, signal, turn)) return;
               target = step.next;
@@ -659,7 +659,7 @@ function renderPrompt(run: StoredRun, template: string) {
   return { text, record: { prompt: redact(redacted).slice(0, 50000), bindings: Object.keys(bindings).length ? bindings : undefined } };
 }
 
-function loopItems(run: StoredRun, step: ForeachStep): InputValue[] {
+function loopItems(run: StoredRun, step: LoopStep): InputValue[] {
   const [kind, source, field] = step.items.split(".");
   const values = kind === "input" ? run.inputs : Object.hasOwn(run.results, source) ? run.results[source] : {};
   const key = kind === "input" ? source : field;

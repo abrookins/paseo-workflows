@@ -727,7 +727,7 @@ test("pans, moves and wires steps, and deletes selections on the canvas", { time
   assert.deepEqual(errors, []);
 });
 
-test("adds a For each step, chooses its list and previews the repeated steps", { timeout: 15000 }, async (t) => {
+test("adds a Loop step, chooses its list and previews the repeated steps", { timeout: 15000 }, async (t) => {
   const workflow = createWorkflow("loop-editor", "Patch services");
   workflow.inputs = [{ name: "services", label: "Services", required: true }];
   workflow.steps.find(({ id }) => id === "decision").prompt = "Pass when the patch is verified.";
@@ -741,9 +741,9 @@ test("adds a For each step, chooses its list and previews the repeated steps", {
   await page.goto(new URL("../preview/index.html", import.meta.url).href);
 
   await page.locator("summary", { hasText: "Add step" }).click();
-  await page.getByRole("button", { name: "For each", exact: true }).click();
+  await page.getByRole("button", { name: "Loop", exact: true }).click();
   const inspector = page.getByLabel("Step inspector");
-  await inspector.getByRole("heading", { name: "For each", exact: true }).waitFor();
+  await inspector.getByRole("heading", { name: "Loop", exact: true }).waitFor();
   await page.getByText("Choose a list", { exact: true }).waitFor();
   const list = inspector.getByLabel("List to repeat over");
   assert.equal(await inspector.locator("datalist option").first().getAttribute("value"), "input.services");
@@ -754,28 +754,28 @@ test("adds a For each step, chooses its list and previews the repeated steps", {
   await page.getByRole("combobox", { name: "Done destination" }).selectOption("step:end");
 
   await page.getByTestId("rf__node-start").click();
-  await page.getByRole("combobox", { name: "Next step" }).selectOption({ label: "For each" });
+  await page.getByRole("combobox", { name: "Next step" }).selectOption({ label: "Loop" });
   await page.getByTestId("rf__node-decision").click();
-  await page.getByRole("combobox", { name: "Pass destination" }).selectOption({ label: "For each" });
+  await page.getByRole("combobox", { name: "Pass destination" }).selectOption({ label: "Loop" });
   await page.getByTestId("rf__edge-decision/pass").getByText("Pass · Loop").waitFor();
 
   await page.getByRole("button", { name: "Preview", exact: true }).click();
   assert.equal(await page.getByRole("list", { name: "Preflight results" }).count(), 0);
   await page.getByRole("button", { name: "Start preview", exact: true }).click();
-  await page.getByText("For each · one simulated item.", { exact: true }).waitFor();
+  await page.getByText("Loop · one simulated item.", { exact: true }).waitFor();
   await page.getByRole("button", { name: "End agent turn", exact: true }).click();
   await page.getByRole("button", { name: "Pass", exact: true }).click();
-  await page.getByText("For each · finished the list.", { exact: true }).waitFor();
+  await page.getByText("Loop · finished the list.", { exact: true }).waitFor();
   await page.getByText("Workflow complete.", { exact: true }).waitFor();
   assert.deepEqual(errors, []);
 });
 
-test("configures a parallel For each step and shows each item's child agent during a run", { timeout: 20000 }, async (t) => {
+test("configures a parallel Loop step and shows each item's child agent during a run", { timeout: 20000 }, async (t) => {
   const workflow = createWorkflow("fan-out-editor", "Patch in parallel");
   workflow.inputs = [{ name: "services", label: "Services", required: true }];
   workflow.steps = [
     { kind: "start", id: "start", title: "Start", next: "fan" },
-    { kind: "foreach", id: "fan", title: "Patch each service", items: "input.services", parallel: true, concurrency: 2, each: "patch", next: "end" },
+    { kind: "loop", id: "fan", title: "Patch each service", items: "input.services", parallel: true, concurrency: 2, each: "patch", next: "end" },
     { kind: "delegate", id: "patch", title: "Patch", input: "Patch {{step.fan.item}}.", outputs: ["branch"], next: "fan" },
     { kind: "end", id: "end", title: "End" },
   ].map((step, i) => ({ ...step, position: { x: (i === 2 ? 1 : i === 3 ? 2 : i) * 285, y: i === 2 ? 240 : 0 } }));

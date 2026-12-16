@@ -30,12 +30,12 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
         target = current.next;
         continue;
       }
-      if (current.kind === "foreach" && current.parallel) {
+      if (current.kind === "loop" && current.parallel) {
         history.push(`${current.title} · one simulated child agent per item.`);
         target = current.next;
         continue;
       }
-      if (current.kind === "foreach") {
+      if (current.kind === "loop") {
         // The preview has no run inputs, so it walks the repeated steps once.
         const repeated = Boolean(counts[current.id]);
         counts = { ...counts, [current.id]: repeated ? 0 : 1 };

@@ -44,7 +44,7 @@ const variants = [
   }),
   node.extend({ kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next, inputSchema: inputSchema.optional() }),
   node.extend({
-    kind: z.literal("foreach"), items: z.string().max(120), each: next, next,
+    kind: z.literal("loop"), items: z.string().max(120), each: next, next,
     parallel: z.boolean().optional(), concurrency: z.number().int().min(1).max(20).optional(),
   }),
   node.extend({ kind: z.literal("end") }),
@@ -91,7 +91,7 @@ export type Workflow = z.infer<typeof workflowSchema>;
 export type Step = z.infer<typeof stepSchema>;
 export type ResultStep = Extract<Step, { kind: "agent" | "delegate" }>;
 export type CheckpointStep = Extract<Step, { kind: "checkpoint" }>;
-export type ForeachStep = Extract<Step, { kind: "foreach" }>;
+export type LoopStep = Extract<Step, { kind: "loop" }>;
 export type StepKind = Step["kind"];
 export type StepPosition = Step["position"];
 
@@ -123,17 +123,17 @@ export const stepTypes: { [K in StepKind]: StepType<K> } = {
     create: (base) => ({ ...base, kind: "retry", next: null, maxRetries: null, corrections: false, message: "" }),
   },
   checkpoint: { label: "Checkpoint", symbol: "◇", create: (base) => ({ ...base, kind: "checkpoint", message: "", approved: null, declined: null }) },
-  foreach: { label: "For each", symbol: "≡", create: (base) => ({ ...base, kind: "foreach", items: "", each: null, next: null }) },
+  loop: { label: "Loop", symbol: "≡", create: (base) => ({ ...base, kind: "loop", items: "", each: null, next: null }) },
   end: { label: "End", symbol: "■", create: (base) => ({ ...base, kind: "end" }) },
 };
 
 export const defaultRetryMessage = "Continue from your last turn. Address the remaining work and show the evidence before stopping.";
-export const editableKinds = ["agent", "delegate", "await", "decision", "retry", "checkpoint", "foreach"] as const;
+export const editableKinds = ["agent", "delegate", "await", "decision", "retry", "checkpoint", "loop"] as const;
 export const defaultConcurrency = 5;
 /** A parallel loop keeps one child agent per item, keyed by its Delegate step and the item's position. */
 export const delegateKey = (stepId: string, index: number) => `${stepId}#${index}`;
 export const delegateStepId = (key: string) => key.split("#")[0];
-export function loopFields(step: ForeachStep) {
+export function loopFields(step: LoopStep) {
   return step.parallel ? ["item", "index", "total", "results", "completed", "failed"] : ["item", "index", "total"];
 }
 export const maxLoopItems = 100;
@@ -179,7 +179,7 @@ export function routes(step: Step) {
     { id: "approved", label: "Approve", target: step.approved },
     { id: "declined", label: "Decline", target: step.declined },
   ];
-  if (step.kind === "foreach") return [
+  if (step.kind === "loop") return [
     { id: "each", label: "Each item", target: step.each },
     { id: "next", label: "Done", target: step.next },
   ];
@@ -196,7 +196,7 @@ export function setRoute(step: Step, route: string, target: string | null): Step
   }
   if (step.kind === "checkpoint" && (route === "approved" || route === "declined")) return { ...step, [route]: target };
   if (step.kind === "retry" && route === "exhausted") return { ...step, exhausted: target };
-  if (step.kind === "foreach" && route === "each") return { ...step, each: target };
+  if (step.kind === "loop" && route === "each") return { ...step, each: target };
   return "next" in step && route === "next" ? { ...step, next: target } : step;
 }
 
@@ -223,8 +223,8 @@ export function loopRoutes(workflow: Workflow) {
   return loops;
 }
 
-/** The steps a For each step repeats: everything its "Each item" route reaches before returning to it. */
-export function loopBody(workflow: Workflow, loop: ForeachStep) {
+/** The steps a Loop step repeats: everything its "Each item" route reaches before returning to it. */
+export function loopBody(workflow: Workflow, loop: LoopStep) {
   const steps = new Map(workflow.steps.map((step) => [step.id, step]));
   const body = new Set<string>();
   const pending = [loop.each];

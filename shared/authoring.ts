@@ -74,7 +74,7 @@ function compactLayout(workflow: Workflow, loops: Set<string>, rank: (id: string
   while (current) {
     spine.push(current);
     const choices = forward(current);
-    const preferred = current.kind === "decision" ? current.primaryOutcome : current.kind === "foreach" ? "next" : undefined;
+    const preferred = current.kind === "decision" ? current.primaryOutcome : current.kind === "loop" ? "next" : undefined;
     const picked = choices.find(({ id }) => id === preferred);
     const continuations = choices.filter(({ step }) => step.kind !== "end" && step.kind !== "retry");
     if (picked || continuations.length <= 1) {
@@ -189,7 +189,7 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
     const producesField = (producer?.kind === "agent" || producer?.kind === "delegate") &&
       (producer.outputSchema ? Object.hasOwn(producer.outputSchema.properties ?? {}, field) : producer.outputs?.includes(field));
     const declared = kind === "input" ? inputs.has(source) : producesField
-      || producer?.kind === "foreach" && loopFields(producer).includes(field)
+      || producer?.kind === "loop" && loopFields(producer).includes(field)
       || producer?.kind === "checkpoint" && (["choice", "response"].includes(field)
         || Object.hasOwn(producer.inputSchema?.properties ?? {}, field));
     return { kind, source, producer, producesField, declared };
@@ -225,7 +225,7 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
     }
     const text = step.kind === "agent" || step.kind === "delegate" ? step.input : step.kind === "decision" ? step.prompt
       : step.kind === "retry" || step.kind === "checkpoint" ? step.message : "";
-    if (step.kind === "foreach") {
+    if (step.kind === "loop") {
       if (!step.items.trim()) error(`Choose the list that "${step.title}" repeats over.`);
       else if (!listReference.test(step.items) || !reference(step.items).declared) {
         error(`"${step.title}" repeats over undeclared value ${step.items}.`);
