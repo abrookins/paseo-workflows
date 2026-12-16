@@ -1,4 +1,4 @@
-import { loopRoutes, routes, workflowSchema, type InputValue, type InputValues, type Step, type Workflow, type WorkflowLayout, type draftWorkflowSchema } from "./workflow.ts";
+import { loopBody, loopFields, loopRoutes, routes, workflowSchema, type InputValue, type InputValues, type Step, type Workflow, type WorkflowLayout, type draftWorkflowSchema } from "./workflow.ts";
 import { inputFields, inputText } from "./inputs.ts";
 import type { z } from "zod";
 
@@ -74,7 +74,7 @@ function compactLayout(workflow: Workflow, loops: Set<string>, rank: (id: string
   while (current) {
     spine.push(current);
     const choices = forward(current);
-    const preferred = current.kind === "decision" ? current.primaryOutcome : undefined;
+    const preferred = current.kind === "decision" ? current.primaryOutcome : current.kind === "foreach" ? "next" : undefined;
     const picked = choices.find(({ id }) => id === preferred);
     const continuations = choices.filter(({ step }) => step.kind !== "end" && step.kind !== "retry");
     if (picked || continuations.length <= 1) {
@@ -140,6 +140,7 @@ function compactLayout(workflow: Workflow, loops: Set<string>, rank: (id: string
 }
 
 const variable = /\{\{\s*((?:input|approval)\.[\w-]+|step\.[\w-]+\.[\w-]+)\s*\}\}/g;
+const listReference = /^(?:input\.[\w-]+|step\.[\w-]+\.[\w-]+)$/;
 
 export function renderText(text: string, inputs: InputValues, results: Record<string, InputValues>,
   format?: (name: string, value: InputValue) => string, approvals: InputValues = {}) {
@@ -180,6 +181,17 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
     }
     return false;
   }
+  function reference(name: string) {
+    const [kind, source, field] = name.split(".");
+    const producer = steps.get(source);
+    const producesField = (producer?.kind === "agent" || producer?.kind === "delegate") &&
+      (producer.outputSchema ? Object.hasOwn(producer.outputSchema.properties ?? {}, field) : producer.outputs?.includes(field));
+    const declared = kind === "input" ? inputs.has(source) : producesField
+      || producer?.kind === "foreach" && loopFields.includes(field)
+      || producer?.kind === "checkpoint" && (["choice", "response"].includes(field)
+        || Object.hasOwn(producer.inputSchema?.properties ?? {}, field));
+    return { kind, source, producer, producesField, declared };
+  }
   if (!workflow.title.trim()) diagnostics.push({ severity: "error", message: "Give the workflow a name." });
   while (pending.length) {
     const id = pending.pop()!;
@@ -211,16 +223,18 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
     }
     const text = step.kind === "agent" || step.kind === "delegate" ? step.input : step.kind === "decision" ? step.prompt
       : step.kind === "retry" || step.kind === "checkpoint" ? step.message : "";
+    if (step.kind === "foreach") {
+      if (!step.items.trim()) error(`Choose the list that "${step.title}" repeats over.`);
+      else if (!listReference.test(step.items) || !reference(step.items).declared) {
+        error(`"${step.title}" repeats over undeclared value ${step.items}.`);
+      }
+      if (step.each && !loopBody(workflow, step).returns) error(`Connect the last step for each item back to "${step.title}".`);
+    }
     for (const [, name] of text.matchAll(variable)) {
-      const [kind, source, field] = name.split(".");
-      const producer = steps.get(source);
-      const producesField = (producer?.kind === "agent" || producer?.kind === "delegate") &&
-        (producer.outputSchema ? Object.hasOwn(producer.outputSchema.properties ?? {}, field) : producer.outputs?.includes(field));
+      const { kind, source, producer, producesField, declared } = reference(name);
       if (kind === "approval") {
         if (producer?.kind !== "checkpoint") error(`"${step.title}" refers to a missing checkpoint ${source}.`);
-      } else if (kind === "input" ? !inputs.has(source)
-        : !producesField && !(producer?.kind === "checkpoint" && (["choice", "response"].includes(field)
-          || Object.hasOwn(producer.inputSchema?.properties ?? {}, field)))) {
+      } else if (!declared) {
         error(`"${step.title}" refers to undeclared value ${name}.`);
       }
       if (kind === "step" && producer?.kind === "delegate" && producesField &&

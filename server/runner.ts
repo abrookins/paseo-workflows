@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { canRetryDecision, isRunning, type ApprovalReceipt, type checkpointReplySchema, type retryDecisionSchema, type DelegatedTask, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
 import { preflight, renderText } from "../shared/authoring.ts";
 import { inputText } from "../shared/inputs.ts";
-import { defaultRetryMessage, retryLimit, waitsForTurnOnEntry, type Step, type Workflow } from "../shared/workflow.ts";
+import { defaultRetryMessage, loopBody, maxLoopItems, retryLimit, waitsForTurnOnEntry, type ForeachStep, type InputValue, type Step, type Workflow } from "../shared/workflow.ts";
 import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyValues, initialObjective, scrub, type Turn } from "./evidence.ts";
 import { validateCheckpointInputs, validateInputs, validateStepSchemas } from "./inputs.ts";
 import { readOutputs, withOutputs } from "./outputs.ts";
@@ -21,6 +21,8 @@ export interface AgentPort {
 type EventDetails = Omit<RunEvent, "id" | "time" | "text">;
 type PromptRecord = Pick<RunEvent, "bindings"> & { prompt: string };
 type RunStore = Pick<Store, "get" | "put" | "archive">;
+// A run that keeps restarting loops without waiting for an agent would otherwise never reach the transition limit.
+const maxLoopIterations = 500;
 
 export class Runner {
   private readonly shutdown = new AbortController();
@@ -66,6 +68,7 @@ export class Runner {
       stepId, status: "judging", retries: {}, events: [], workflow,
       objective: scrub(options.objective), includeToolOutput: options.includeToolOutput,
       turnId: null, messageId: null, nextStep: null, transitions: 0, lastJudgedTurn: null, inputs, results: {}, approvalReceipts: {}, delegates: {},
+      loops: {}, loopIterations: 0,
     };
     if (previous) this.store.archive(previous);
     this.save(run, "Started workflow.", { turnId: snapshot.turnId ?? undefined });
@@ -294,6 +297,20 @@ export class Runner {
     if (!this.current(run)) await agent.stopDelegate?.(task.agentId).catch(() => undefined);
   }
 
+  /** Gives the next item a clean slate, so one item's approval, results or retries never carry over to another. */
+  private async resetLoopBody(run: StoredRun, loop: ForeachStep, agent: AgentPort) {
+    const { body } = loopBody(run.workflow, loop);
+    const running = Object.entries(this.get(run.agentId)?.delegates ?? {})
+      .filter(([id, task]) => body.has(id) && task.status === "running");
+    await Promise.allSettled(running.map(([, task]) => agent.stopDelegate?.(task.agentId)));
+    if (!this.current(run)) return;
+    this.save(run);
+    for (const id of body) {
+      for (const state of [run.results, run.approvalReceipts, run.retries, run.loops, run.delegates]) delete state[id];
+    }
+    this.store.put(run);
+  }
+
   private async advance(run: StoredRun, target: string | null, agent: AgentPort, turn?: Turn, silent = false, observed?: string | null) {
     let review = "";
     const controller = new AbortController();
@@ -325,6 +342,32 @@ export class Runner {
             run.status = "awaiting-input";
             this.save(run, "Waiting for your decision.", rendered.record);
             return;
+          }
+          case "foreach": {
+            const loop = Object.hasOwn(run.loops, step.id) ? run.loops[step.id] : undefined;
+            const items = loop?.items ?? loopItems(run, step);
+            const index = loop ? loop.index + 1 : 0;
+            if (index >= items.length) {
+              delete run.loops[step.id];
+              this.save(run, items.length ? `Finished all ${items.length} items.` : "The list is empty. Skipping its steps.",
+                { nextStepId: step.next ?? undefined });
+              target = step.next;
+              break;
+            }
+            if (++run.loopIterations > maxLoopIterations) {
+              this.finish(run, "exhausted", `Reached the workflow loop limit (${maxLoopIterations} items).`);
+              return;
+            }
+            await this.resetLoopBody(run, step, agent);
+            if (!this.current(run)) return;
+            run.loops[step.id] = { items, index };
+            run.results[step.id] = { item: items[index], index: index + 1, total: items.length };
+            run.transitions = 0;
+            this.save(run, `Item ${index + 1} of ${items.length}.`, {
+              nextStepId: step.each ?? undefined, outputs: historyValues(run.results[step.id], redactForRun(run)),
+            });
+            target = step.each;
+            break;
           }
           case "delegate":
             if (!Object.hasOwn(run.delegates, step.id)) {
@@ -545,6 +588,18 @@ function renderPrompt(run: StoredRun, template: string) {
     return bindings[name];
   }, run.approvalReceipts);
   return { text, record: { prompt: redact(redacted).slice(0, 50000), bindings: Object.keys(bindings).length ? bindings : undefined } };
+}
+
+function loopItems(run: StoredRun, step: ForeachStep): InputValue[] {
+  const [kind, source, field] = step.items.split(".");
+  const values = kind === "input" ? run.inputs : Object.hasOwn(run.results, source) ? run.results[source] : {};
+  const key = kind === "input" ? source : field;
+  const value = Object.hasOwn(values, key) ? values[key] : null;
+  const items = typeof value === "string" ? value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean)
+    : value === null ? [] : value;
+  if (!Array.isArray(items)) throw new Error(`"${step.title}" needs a list, or text with one item per line.`);
+  if (items.length > maxLoopItems) throw new Error(`"${step.title}" can repeat over at most ${maxLoopItems} items.`);
+  return items;
 }
 
 function redactForRun(run: StoredRun) {

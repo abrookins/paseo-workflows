@@ -20,6 +20,14 @@ Open the plugin’s **OpenAI** settings in Paseo. Enter the path to a `.env` fil
 2. Open an agent session and select **Run workflow** above the message box. Choose **Run now** to start or **Observe turn** to attach to a turn already in progress.
 3. Open the workflow’s **History** to see each run’s session, steps, turn IDs, and judge outcomes.
 
+## Repeat steps for each item
+
+A **For each** step repeats the steps on its **Each item** route once for every item in a list, in order. Connect the last repeated step back to the For each step, and connect **Done** to the step that runs after the list is finished.
+
+Set **List to repeat over** to a run input such as `input.services` or to an earlier step’s result such as `step.find.services`. The value can be a list, or text with one item per line. Reference the current item as `{{step.<id>.item}}`, with `{{step.<id>.index}}` and `{{step.<id>.total}}` for progress.
+
+A Checkpoint among the repeated steps asks for one approval per item. Route **Decline** back to the For each step to skip that item and continue. Results, approvals and retries from one item are cleared before the next item starts. A run repeats over at most 100 items.
+
 Enter `/workflow-run <workflow name>` in the session to start from a specific step or use **Start silently**. A silent start waits for the next turn when the agent is idle.
 
 Workflows stores definitions and run history on the daemon. Decisions send relevant turn messages and tool status to OpenAI. The run panel lets you include shell output excerpts.

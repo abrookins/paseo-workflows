@@ -30,6 +30,14 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
         target = current.next;
         continue;
       }
+      if (current.kind === "foreach") {
+        // The preview has no run inputs, so it walks the repeated steps once.
+        const repeated = Boolean(counts[current.id]);
+        counts = { ...counts, [current.id]: repeated ? 0 : 1 };
+        history.push(repeated ? `${current.title} · finished the list.` : `${current.title} · one simulated item.`);
+        target = repeated ? current.next : current.each;
+        continue;
+      }
       if (current.kind === "retry") {
         const limit = retryLimit(workflow, current);
         const used = counts[current.id] ?? 0;

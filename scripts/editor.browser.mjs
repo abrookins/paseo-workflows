@@ -726,3 +726,46 @@ test("pans, moves and wires steps, and deletes selections on the canvas", { time
   assert.equal(workflow.steps.find(({ id }) => id === "decision").outcomes[0].target, null);
   assert.deepEqual(errors, []);
 });
+
+test("adds a For each step, chooses its list and previews the repeated steps", { timeout: 15000 }, async (t) => {
+  const workflow = createWorkflow("loop-editor", "Patch services");
+  workflow.inputs = [{ name: "services", label: "Services", required: true }];
+  workflow.steps.find(({ id }) => id === "decision").prompt = "Pass when the patch is verified.";
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1100, height: 900 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.addInitScript((definition) => localStorage.setItem("paseo-workflows-preview", JSON.stringify([definition])), workflow);
+  await page.goto(new URL("../preview/index.html", import.meta.url).href);
+
+  await page.locator("summary", { hasText: "Add step" }).click();
+  await page.getByRole("button", { name: "For each", exact: true }).click();
+  const inspector = page.getByLabel("Step inspector");
+  await inspector.getByRole("heading", { name: "For each", exact: true }).waitFor();
+  await page.getByText("Choose a list", { exact: true }).waitFor();
+  const list = inspector.getByLabel("List to repeat over");
+  assert.equal(await inspector.locator("datalist option").first().getAttribute("value"), "input.services");
+  await list.fill("input.services");
+  await page.getByText("Repeat for each item in input.services", { exact: true }).waitFor();
+  await inspector.getByText(/\{\{step\.[\w-]+\.item\}\}/).waitFor();
+  await page.getByRole("combobox", { name: "Each item destination" }).selectOption("step:agent");
+  await page.getByRole("combobox", { name: "Done destination" }).selectOption("step:end");
+
+  await page.getByTestId("rf__node-start").click();
+  await page.getByRole("combobox", { name: "Next step" }).selectOption({ label: "For each" });
+  await page.getByTestId("rf__node-decision").click();
+  await page.getByRole("combobox", { name: "Pass destination" }).selectOption({ label: "For each" });
+  await page.getByTestId("rf__edge-decision/pass").getByText("Pass · Loop").waitFor();
+
+  await page.getByRole("button", { name: "Preview", exact: true }).click();
+  assert.equal(await page.getByRole("list", { name: "Preflight results" }).count(), 0);
+  await page.getByRole("button", { name: "Start preview", exact: true }).click();
+  await page.getByText("For each · one simulated item.", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "End agent turn", exact: true }).click();
+  await page.getByRole("button", { name: "Pass", exact: true }).click();
+  await page.getByText("For each · finished the list.", { exact: true }).waitFor();
+  await page.getByText("Workflow complete.", { exact: true }).waitFor();
+  assert.deepEqual(errors, []);
+});
