@@ -213,8 +213,8 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
       const producesField = (producer?.kind === "agent" || producer?.kind === "delegate") &&
         (producer.outputSchema ? Object.hasOwn(producer.outputSchema.properties ?? {}, field) : producer.outputs?.includes(field));
       if (kind === "input" ? !inputs.has(source)
-        : !producesField
-          && !(producer?.kind === "checkpoint" && ["choice", "response"].includes(field))) {
+        : !producesField && !(producer?.kind === "checkpoint" && (["choice", "response"].includes(field)
+          || Object.hasOwn(producer.inputSchema?.properties ?? {}, field)))) {
         error(`"${step.title}" refers to undeclared value ${name}.`);
       }
       if (kind === "step" && producer?.kind === "delegate" && producesField &&

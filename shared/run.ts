@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { decisionFields, inputValues, workflowSchema } from "./workflow.ts";
+import { decisionFields, inputSchema, inputValues, workflowSchema } from "./workflow.ts";
 
 export const runOptionsSchema = z.object({
   workflowId: z.string().min(1).max(100),
@@ -19,6 +19,7 @@ export const checkpointReplySchema = z.object({
   checkpointId: z.string().uuid(),
   choice: checkpointChoice,
   response: z.string().trim().max(4000).default(""),
+  inputs: inputValues.optional(),
 });
 const decisionSnapshot = z.object({ ...decisionFields, prompt: z.string().max(50000) });
 const delegateSchema = z.object({
@@ -57,7 +58,7 @@ export const runSummarySchema = z.object({
   status: runStatusSchema,
   retries: z.record(z.string(), z.number().int().nonnegative()),
   events: z.array(runEventSchema),
-  checkpoint: z.object({ id: z.string().uuid(), message: z.string() }).nullable().optional(),
+  checkpoint: z.object({ id: z.string().uuid(), message: z.string(), inputSchema: inputSchema.optional() }).nullable().optional(),
   delegates: z.record(z.string(), delegateSchema.omit({ messageId: true, outputs: true, validationError: true })).default({}),
 });
 

@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { isRunning, runSummarySchema, type RunSummary } from "../shared/run";
-import { stepTypes, waitsForTurnOnEntry, type Workflow } from "../shared/workflow";
+import { stepTypes, waitsForTurnOnEntry, type InputValues, type Workflow } from "../shared/workflow";
 import { preflight } from "../shared/authoring";
 import { inputFields, readInputFields } from "../shared/inputs";
+import { InputFields } from "./input-fields";
 
 const send = (message: object) => window.parent.postMessage(message, "*");
 type Agent = { id: string; label: string; running: boolean };
@@ -92,18 +93,8 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
         onChange={(event) => setObjective(event.target.value)} /></label>
       {fields.length > 0 && <fieldset className="run-inputs">
         <legend>Workflow inputs</legend>
-        {fields.map(({ name, label, required, kind, description }) => {
-          const value = Object.hasOwn(inputDraft, name) ? inputDraft[name] : "";
-          const change = (event: { target: { value: string } }) => setInputDraft((previous) => ({ ...previous, [name]: event.target.value }));
-          return <label key={name} className="field">{label}
-            {kind === "boolean" ? <select value={value} required={required} onChange={change}>
-              <option value="">Choose…</option><option value="true">True</option><option value="false">False</option>
-            </select> : kind === "number" ? <input type="number" step="any" value={value} required={required} onChange={change} />
-              : <textarea rows={2} value={value} required={required} placeholder={kind === "json" ? "JSON value" : undefined}
-                maxLength={workflow.inputSchema ? 48000 : 4000} onChange={change} />}
-            {description && <span className="help">{description}</span>}
-          </label>;
-        })}
+        <InputFields fields={fields} draft={inputDraft} maxLength={workflow.inputSchema ? 48000 : 4000}
+          onChange={(name, value) => setInputDraft((previous) => ({ ...previous, [name]: value }))} />
       </fieldset>}
       <label className="switch"><input type="checkbox" checked={includeToolOutput}
         onChange={(event) => setIncludeToolOutput(event.target.checked)} /> Include shell output excerpts</label>
@@ -140,10 +131,11 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
         })}
       </ul>}
       {active.status === "awaiting-input" && active.checkpoint &&
-        <CheckpointPrompt key={active.checkpoint.id} prompt={active.checkpoint.message} disabled={working} answer={(choice, response) => {
+        <CheckpointPrompt key={active.checkpoint.id} prompt={active.checkpoint.message} schema={active.checkpoint.inputSchema}
+          disabled={working} answer={(choice, response, inputs) => {
           setWorking(true);
           setError("");
-          send({ type: "run.checkpoint", agentId, runId: active.id, checkpointId: active.checkpoint?.id, choice, response });
+          send({ type: "run.checkpoint", agentId, runId: active.id, checkpointId: active.checkpoint?.id, choice, response, inputs });
         }} />}
       <ol className="run-history" aria-live="polite">
         {active.events.map((entry, index) => <li key={index}>{entry.text}</li>)}
@@ -152,17 +144,25 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
   </>;
 }
 
-function CheckpointPrompt({ prompt, disabled, answer }: {
-  prompt: string; disabled: boolean; answer: (choice: "approved" | "declined", response: string) => void;
+export function CheckpointPrompt({ prompt, schema, disabled = false, answer }: {
+  prompt: string; schema?: Workflow["inputSchema"]; disabled?: boolean;
+  answer: (choice: "approved" | "declined", response: string, inputs?: InputValues) => void;
 }) {
   const [response, setResponse] = useState("");
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const fields = inputFields({ inputSchema: schema });
+  const { inputs, missing, error } = readInputFields(fields, draft, Boolean(schema));
   return <div className="route">
     <div className="step-message">{prompt}</div>
-    <label className="field">Response <textarea value={response} rows={3} maxLength={4000}
-      onChange={(event) => setResponse(event.target.value)} /></label>
+    {schema ? <InputFields fields={fields} draft={draft} onChange={(name, value) => setDraft((previous) => ({ ...previous, [name]: value }))} />
+      : <label className="field">Response <textarea value={response} rows={3} maxLength={4000}
+        onChange={(event) => setResponse(event.target.value)} /></label>}
+    {error && <p className="run-error" role="alert">{error}</p>}
     <div className="outcome-buttons">
-      <button type="button" className="button accent" disabled={disabled} onClick={() => answer("approved", response)}>Approve and continue</button>
-      <button type="button" className="button" disabled={disabled} onClick={() => answer("declined", response)}>Decline</button>
+      <button type="button" className="button accent" disabled={disabled || missing || Boolean(error)}
+        onClick={() => answer("approved", response, schema ? inputs : undefined)}>Approve and continue</button>
+      <button type="button" className="button" disabled={disabled || missing || Boolean(error)}
+        onClick={() => answer("declined", response, schema ? inputs : undefined)}>Decline</button>
     </div>
   </div>;
 }

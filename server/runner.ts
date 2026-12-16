@@ -4,7 +4,7 @@ import { preflight, renderText } from "../shared/authoring.ts";
 import { inputText } from "../shared/inputs.ts";
 import { defaultRetryMessage, retryLimit, waitsForTurnOnEntry, type Step, type Workflow } from "../shared/workflow.ts";
 import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyValues, initialObjective, scrub, type Turn } from "./evidence.ts";
-import { validateInputs, validateOutputSchemas } from "./inputs.ts";
+import { validateCheckpointInputs, validateInputs, validateStepSchemas } from "./inputs.ts";
 import { readOutputs, withOutputs } from "./outputs.ts";
 import type { Judge } from "./openai.ts";
 import type { Store } from "./store.ts";
@@ -53,7 +53,7 @@ export class Runner {
     const invalid = preflight(workflow, stepId).find(({ severity }) => severity === "error");
     if (invalid) throw new Error(invalid.message);
     const inputs = validateInputs(workflow, options.inputs);
-    validateOutputSchemas(workflow);
+    validateStepSchemas(workflow);
     const snapshot = await agent.snapshot();
     const entry = workflow.steps.find(({ id }) => id === stepId);
     if (snapshot.blocked || (snapshot.turnId && !options.silent && !waitsForTurnOnEntry(workflow, entry))) {
@@ -90,8 +90,8 @@ export class Runner {
     const run = pending();
     const step = run.workflow.steps.find(({ id }) => id === run.stepId);
     if (step?.kind !== "checkpoint") throw new Error("The checkpoint step is unavailable.");
+    run.results[step.id] = { ...validateCheckpointInputs(step, reply.inputs), choice, response };
     run.checkpoint = null;
-    run.results[step.id] = { choice, response };
     run.status = "judging";
     this.save(run, choice === "approved" ? "User approved the checkpoint." : "User declined the checkpoint.", {
       checkpoint: { choice, response: redactForRun(run)(response) }, nextStepId: step[choice] ?? undefined,
@@ -297,7 +297,7 @@ export class Runner {
             return;
           case "checkpoint": {
             const rendered = renderPrompt(run, step.message);
-            run.checkpoint = { id: randomUUID(), message: rendered.text };
+            run.checkpoint = { id: randomUUID(), message: rendered.text, inputSchema: step.inputSchema };
             run.status = "awaiting-input";
             this.save(run, "Waiting for your decision.", rendered.record);
             return;

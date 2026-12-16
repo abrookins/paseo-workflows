@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { defaultRetryMessage, retryLimit, type Step, type Workflow } from "../shared/workflow";
 import { preflight } from "../shared/authoring";
+import { CheckpointPrompt } from "./run-panel";
 
 export function Preview({ workflow, close }: { workflow: Workflow; close: () => void }) {
   const first = workflow.steps.find(({ kind }) => kind === "start")!;
@@ -94,12 +95,15 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
         {run.current.outcomes.map((route) => <button className="button" type="button" key={route.id}
           onClick={() => advance(route.target, run.counts, [...run.history, `Decision · ${route.label}`])}>{route.label}</button>)}
       </div>}
-      {run.current?.kind === "checkpoint" && <div className="outcome-buttons">
+      {run.current?.kind === "checkpoint" && (run.current.inputSchema
+        ? <CheckpointPrompt key={run.history.length} prompt={run.current.message} schema={run.current.inputSchema}
+          answer={(choice) => run.current?.kind === "checkpoint" && advance(run.current[choice], run.counts, [...run.history, `Checkpoint ${choice}.`])} />
+        : <div className="outcome-buttons">
         {(["approved", "declined"] as const).map((choice) => <button type="button" className="button" key={choice}
           onClick={() => run.current?.kind === "checkpoint" && advance(run.current[choice], run.counts, [...run.history, `Checkpoint ${choice}.`])}>
           {choice === "approved" ? "Approve" : "Decline"}
         </button>)}
-      </div>}
+      </div>)}
     </div>}
   </>;
 }

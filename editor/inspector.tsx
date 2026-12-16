@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { defaultRetryMessage, editableKinds, fieldName, retryLimit, routes, stepTypes, type ResultStep, type Step, type StepKind, type Workflow } from "../shared/workflow";
+import { defaultRetryMessage, editableKinds, fieldName, retryLimit, routes, stepTypes, type CheckpointStep, type ResultStep, type Step, type StepKind, type Workflow } from "../shared/workflow";
 import type { SchemaDraft } from "./edit-history";
 
 const descriptions: Record<StepKind, string> = {
@@ -14,7 +14,7 @@ const descriptions: Record<StepKind, string> = {
 };
 
 export function Inspector({ workflow, step, update, connect, add, newId, remove, defaults, rename, setInputs, schemaText, schemaError, editInputSchema,
-  outputSchemaDraft, editOutputSchema, close, children }: {
+  stepSchemaDraft, editStepSchema, close, children }: {
   workflow: Workflow;
   step?: Step;
   update: (step: Step, group?: HTMLElement) => void;
@@ -28,8 +28,8 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
   schemaText: string;
   schemaError?: string;
   editInputSchema: (text: string, group: HTMLElement) => void;
-  outputSchemaDraft?: SchemaDraft;
-  editOutputSchema: (step: ResultStep, text: string, group: HTMLElement) => void;
+  stepSchemaDraft?: SchemaDraft;
+  editStepSchema: (step: ResultStep | CheckpointStep, text: string, group: HTMLElement) => void;
   close: () => void;
   children?: ReactNode;
 }) {
@@ -105,16 +105,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
               event.target.value = step.outputs?.join(", ") ?? "";
             }
           }} /></label>}
-        <details key={step.id}>
-          <summary>Output schema</summary>
-          <p className="help">The schema validates results and replaces the result names when set.</p>
-          <label className="field">Output schema JSON<textarea rows={7}
-            value={outputSchemaDraft?.text ?? (step.outputSchema ? JSON.stringify(step.outputSchema, null, 2) : "")}
-            spellCheck={false}
-            placeholder={'{"type":"object","properties":{"status":{"enum":["pass","fail"]}},"required":["status"]}'}
-            onChange={(event) => editOutputSchema(step, event.target.value, event.currentTarget)} /></label>
-          {outputSchemaDraft?.error && <p className="run-error" role="alert">{outputSchemaDraft.error}</p>}
-        </details>
+        <StepSchemaEditor key={step.id} step={step} draft={stepSchemaDraft} edit={editStepSchema} />
         <p className="help">Reference a result as { `{{step.${step.id}.name}}` }.</p>
       </>}
       {step.kind === "delegate" && <label className="field">Maximum retries
@@ -128,8 +119,12 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
             onChange={(event) => update({ ...step, delegates: event.target.checked
               ? [...step.delegates, id] : step.delegates.filter((delegate) => delegate !== id) })} /> {title || id}</label>)}
       </fieldset>}
-      {step.kind === "checkpoint" && <label className="field">What needs a decision?<textarea rows={5} value={step.message}
-        maxLength={4000} onChange={(event) => update({ ...step, message: event.target.value }, event.currentTarget)} /></label>}
+      {step.kind === "checkpoint" && <>
+        <label className="field">What needs a decision?<textarea rows={5} value={step.message}
+          maxLength={4000} onChange={(event) => update({ ...step, message: event.target.value }, event.currentTarget)} /></label>
+        <StepSchemaEditor key={step.id} step={step} draft={stepSchemaDraft} edit={editStepSchema} />
+        {step.inputSchema && <p className="help">Reference an answer as { `{{step.${step.id}.name}}` }.</p>}
+      </>}
       {step.kind === "decision" && <>
         <div className="judge"><span className="judge-indicator" /><strong>Luna</strong><span>Decision endpoint</span></div>
         <label className="field">Judge prompt<textarea rows={8} value={step.prompt} maxLength={20000}
@@ -199,6 +194,26 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
       <button type="button" className="button danger" onClick={() => remove(step.id)}>Remove step</button>
     </div>}
   </>;
+}
+
+function StepSchemaEditor({ step, draft, edit }: {
+  step: ResultStep | CheckpointStep; draft?: SchemaDraft;
+  edit: (step: ResultStep | CheckpointStep, text: string, group: HTMLElement) => void;
+}) {
+  const checkpoint = step.kind === "checkpoint";
+  const schema = checkpoint ? step.inputSchema : step.outputSchema;
+  const label = checkpoint ? "Checkpoint input schema" : "Output schema";
+  return <details>
+    <summary>{label}</summary>
+    <p className="help">{checkpoint ? "Add fields to collect when someone approves or declines. Leave blank for a written response."
+      : "The schema validates results and replaces the result names when set."}</p>
+    <label className="field">{label} JSON<textarea rows={7}
+      value={draft?.text ?? (schema ? JSON.stringify(schema, null, 2) : "")}
+      spellCheck={false}
+      placeholder={'{"type":"object","properties":{"status":{"enum":["pass","fail"]}},"required":["status"]}'}
+      onChange={(event) => edit(step, event.target.value, event.currentTarget)} /></label>
+    {draft?.error && <p className="run-error" role="alert">{draft.error}</p>}
+  </details>;
 }
 
 function readCount(raw: string) {

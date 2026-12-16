@@ -326,7 +326,7 @@ test("validates OpenAPI input schemas and keeps JSON values through execution an
     type: "object", additionalProperties: false, required: ["pr", "publish", "options"],
     properties: {
       pr: { type: "integer", minimum: 1 },
-      publish: { type: "boolean" },
+      publish: { type: "boolean", default: false },
       options: { $ref: "#/$defs/options" },
       note: { type: "string" },
     },
@@ -347,19 +347,25 @@ test("validates OpenAPI input schemas and keeps JSON values through execution an
   assert.deepEqual(f.store.definition(saved.id).workflow.inputSchema, schema);
   await assert.rejects(f.start(), /must have required property 'pr'/);
   await assert.rejects(f.start({ inputs: { pr: "123", publish: false, options: {} } }), /\/pr must be integer/);
+  await assert.rejects(f.start({ inputs: { pr: 123, publish: null, options: {} } }), /\/publish must be boolean/);
   await assert.rejects(f.start({ inputs: { pr: 0, publish: false, options: { url: "bad" }, extra: true } }),
     /does not allow 'extra'.*\/pr must be >= 1.*\/options\/url must match format/);
   assert.equal(f.runner.get(agentId), null);
   assert.deepEqual(f.messages, []);
 
-  const inputs = { pr: 123, publish: false, options: { depth: null, paths: ["src"], token: "typed-fixture-token" } };
+  const inputs = { pr: 123, options: { depth: null, paths: ["src"], token: "typed-fixture-token" } };
   const run = await f.start({ inputs });
+  assert.equal(run.inputs.publish, false);
   assert.equal(f.messages[0].text, `Continue the experiment · Work the task\n\nReview 123. Publish false. Options ${JSON.stringify(inputs.options)}. Note .`);
   await f.complete("typed", "MEASURED_RESULT typed-fixture-token");
   const log = new Store(f.directory).historyLog(f.workflow.id, agentId, run.id);
-  assert.deepEqual(log.inputs, { ...inputs, options: { ...inputs.options, token: "[redacted]" } });
+  assert.deepEqual(log.inputs, { ...inputs, publish: false, options: { ...inputs.options, token: "[redacted]" } });
   assert.equal(log.events.find(({ bindings }) => bindings).bindings["input.publish"], "false");
   assert.doesNotMatch(JSON.stringify(log), /typed-fixture-token/);
+  const explicit = await f.start({ inputs: { ...inputs, publish: true } });
+  assert.equal(explicit.inputs.publish, true);
+  assert.match(f.messages.at(-1).text, /Publish true\./);
+  assert.equal((await f.complete("explicit", "MEASURED_RESULT")).status, "completed");
 });
 
 test("observes the already-running turn or the next turn without sending input", async (t) => {
@@ -526,6 +532,30 @@ test("archives checkpoint history with the captured inputs and outputs", async (
   assert.equal(finish.messageId, request.messageId);
   assert.match(finish.answer, /MEASURED_RESULT/);
   assert.doesNotMatch(JSON.stringify(log), /private-fixture-value/);
+});
+
+test("validates a typed checkpoint reply before advancing and records its values", async (t) => {
+  const f = fixture(t);
+  f.workflow.steps.push({
+    id: "consent", title: "Schedule", kind: "checkpoint", position: { x: 0, y: 0 }, message: "When?",
+    approved: "agent", declined: "end", inputSchema: {
+      type: "object", required: ["when"], additionalProperties: false,
+      properties: { when: { type: "string", format: "date-time" }, notify: { type: "boolean", default: false } },
+    },
+  });
+  f.workflow.steps.find(({ id }) => id === "agent").input = "Schedule for {{step.consent.when}}. Notify: {{step.consent.notify}}.";
+  const run = await f.start({ stepId: "consent" });
+  assert.equal(run.status, "awaiting-input");
+  assert.deepEqual(run.checkpoint.inputSchema, f.workflow.steps.at(-1).inputSchema);
+  const reply = { agentId, runId: run.id, checkpointId: run.checkpoint.id, choice: "approved", response: "" };
+  await assert.rejects(f.runner.answerCheckpoint({ ...reply, inputs: { when: "2026-12-14T18:00" } }, f.agent), /date-time/);
+  assert.equal(f.runner.get(agentId).checkpoint.id, run.checkpoint.id);
+  assert.equal(f.messages.length, 0);
+  const when = "2026-12-14T18:00:00Z";
+  const resumed = await f.runner.answerCheckpoint({ ...reply, inputs: { when } }, f.agent);
+  assert.equal(resumed.status, "waiting");
+  assert.match(f.messages[0].text, /Schedule for 2026-12-14T18:00:00Z\. Notify: false\./);
+  assert.deepEqual(resumed.events.find(({ checkpoint }) => checkpoint).outputs, { when, notify: false, choice: "approved", response: "" });
 });
 
 test("checks the key from the chosen env file and distinguishes file and authentication errors", async (t) => {

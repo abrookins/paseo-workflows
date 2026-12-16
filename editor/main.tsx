@@ -2,7 +2,7 @@ import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@xyflow/react/dist/style.css";
 import "./style.css";
-import { createWorkflow, editableKinds, exampleWorkflow, inputSchema, removeStep, setRoute, stepTypes, workflowSchema, type ResultStep, type Step, type Workflow } from "../shared/workflow";
+import { createWorkflow, editableKinds, exampleWorkflow, inputSchema, removeStep, setRoute, stepTypes, workflowSchema, type CheckpointStep, type ResultStep, type Step, type Workflow } from "../shared/workflow";
 import { Graph } from "./graph";
 import { arrangeWorkflow } from "../shared/authoring";
 import { HistoryPanel } from "./history-panel";
@@ -183,9 +183,9 @@ function App() {
   }
 
   function validatedWorkflow() {
-    const schemaError = schemaDraft?.error ?? workflow.steps.flatMap(({ id, title }) => {
-      const error = history.current.outputSchemaDrafts?.[id]?.error;
-      return error ? [`"${title}" output schema. ${error}`] : [];
+    const schemaError = schemaDraft?.error ?? workflow.steps.flatMap(({ id, title, kind }) => {
+      const error = history.current.stepSchemaDrafts?.[id]?.error;
+      return error ? [`"${title}" ${kind === "checkpoint" ? "input" : "output"} schema. ${error}`] : [];
     })[0];
     if (schemaError) {
       setNotice(schemaError);
@@ -263,7 +263,7 @@ function App() {
     }
   }
 
-  function editOutputSchema(step: ResultStep, text: string, group: HTMLElement) {
+  function editStepSchema(step: ResultStep | CheckpointStep, text: string, group: HTMLElement) {
     let schema: ResultStep["outputSchema"];
     let message: string | undefined;
     try {
@@ -275,10 +275,14 @@ function App() {
       ...draft,
       workflow: message ? draft.workflow : {
         ...draft.workflow,
-        steps: draft.workflow.steps.map((candidate) => candidate.id === step.id
-          && (candidate.kind === "agent" || candidate.kind === "delegate") ? { ...candidate, outputSchema: schema } : candidate),
+        steps: draft.workflow.steps.map((candidate) => {
+          if (candidate.id !== step.id) return candidate;
+          if (candidate.kind === "checkpoint") return { ...candidate, inputSchema: schema };
+          if (candidate.kind === "agent" || candidate.kind === "delegate") return { ...candidate, outputSchema: schema };
+          return candidate;
+        }),
       },
-      outputSchemaDrafts: { ...draft.outputSchemaDrafts, [step.id]: { text, error: message } },
+      stepSchemaDrafts: { ...draft.stepSchemaDrafts, [step.id]: { text, error: message } },
     }), group);
   }
 
@@ -378,7 +382,7 @@ function App() {
             setInputs={(inputs, group) => change((current) => ({ ...current, inputs }), group)}
             schemaText={schemaDraftText(history.current)}
             schemaError={schemaDraft?.error} editInputSchema={editInputSchema}
-            outputSchemaDraft={selected ? history.current.outputSchemaDrafts?.[selected] : undefined} editOutputSchema={editOutputSchema}
+            stepSchemaDraft={selected ? history.current.stepSchemaDrafts?.[selected] : undefined} editStepSchema={editStepSchema}
             close={() => setMode("closed")}>
             <details className="section" key={workflow.id}>
               <summary>Import and export</summary>

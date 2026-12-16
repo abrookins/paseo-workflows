@@ -42,7 +42,7 @@ const variants = [
     kind: z.literal("retry"), next, maxRetries: retries.nullable(),
     corrections: z.boolean(), message: z.string().max(20000), exhausted: next.optional(),
   }),
-  node.extend({ kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next }),
+  node.extend({ kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next, inputSchema: inputSchema.optional() }),
   node.extend({ kind: z.literal("end") }),
 ] as const;
 export const stepSchema = z.discriminatedUnion("kind", variants);
@@ -85,6 +85,7 @@ export const workflowSchema = z.object({
 export type Workflow = z.infer<typeof workflowSchema>;
 export type Step = z.infer<typeof stepSchema>;
 export type ResultStep = Extract<Step, { kind: "agent" | "delegate" }>;
+export type CheckpointStep = Extract<Step, { kind: "checkpoint" }>;
 export type StepKind = Step["kind"];
 export type StepPosition = Step["position"];
 

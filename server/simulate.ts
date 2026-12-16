@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { checkpointChoice, runOptionsSchema, type StoredRun } from "../shared/run.ts";
+import { checkpointReplySchema, runOptionsSchema, type StoredRun } from "../shared/run.ts";
 import type { Workflow } from "../shared/workflow.ts";
 import type { Turn } from "./evidence.ts";
 import { Runner, type AgentPort } from "./runner.ts";
@@ -8,7 +8,7 @@ export const simulationSchema = runOptionsSchema.pick({ stepId: true, objective:
   outcomes: z.array(z.string().max(100)).max(200).default([]),
   turns: z.array(z.string().max(20000)).max(200).default([]),
   delegateTurns: z.record(z.string(), z.array(z.string().max(20000)).max(100)).default({}),
-  checkpoints: z.array(z.object({ choice: checkpointChoice, response: z.string().max(4000).default("") })).max(200).default([]),
+  checkpoints: z.array(checkpointReplySchema.pick({ choice: true, response: true, inputs: true })).max(200).default([]),
 });
 
 export async function simulate(workflow: Workflow, options: z.output<typeof simulationSchema>) {

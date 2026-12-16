@@ -5,7 +5,7 @@ export type SchemaDraft = { text: string; error?: string };
 export type EditorDraft = {
   workflow: Workflow;
   schemaDraft?: SchemaDraft;
-  outputSchemaDrafts?: Record<string, SchemaDraft>;
+  stepSchemaDrafts?: Record<string, SchemaDraft>;
 };
 
 export type EditHistory = {
@@ -35,8 +35,8 @@ export function sameDraft(a: EditorDraft, b: EditorDraft | null) {
   if (a === b) return true;
   if (!b || a.schemaDraft?.error !== b.schemaDraft?.error) return false;
   if (a.schemaDraft?.text !== b.schemaDraft?.text && schemaDraftText(a) !== schemaDraftText(b)) return false;
-  if (a.outputSchemaDrafts !== b.outputSchemaDrafts &&
-    JSON.stringify(a.outputSchemaDrafts ?? {}) !== JSON.stringify(b.outputSchemaDrafts ?? {})) return false;
+  if (a.stepSchemaDrafts !== b.stepSchemaDrafts &&
+    JSON.stringify(a.stepSchemaDrafts ?? {}) !== JSON.stringify(b.stepSchemaDrafts ?? {})) return false;
   if (a.workflow === b.workflow) return true;
   const { steps: left, ...leftFields } = a.workflow;
   const { steps: right, ...rightFields } = b.workflow;

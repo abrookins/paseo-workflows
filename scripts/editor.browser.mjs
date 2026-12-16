@@ -197,17 +197,31 @@ test("scrubs the recorded graph and inspects matching turn inputs and outputs", 
   assert.equal(await frame.getByRole("region", { name: "Recorded workflow graph" }).count(), 0);
 });
 
-test("edits input and output schemas and sends typed values from the start form", { timeout: 18000 }, async (t) => {
+test("edits workflow and checkpoint schemas and submits their typed inputs", { timeout: 18000 }, async (t) => {
   const workflow = createWorkflow("typed-inputs", "Typed inputs");
-  workflow.steps.find(({ kind }) => kind === "decision").prompt = "Check the review.";
+  const decision = workflow.steps.find(({ kind }) => kind === "decision");
+  decision.prompt = "Check the review.";
+  decision.outcomes[0].target = "consent";
+  workflow.steps.push({
+    ...stepTypes.checkpoint.create({ id: "consent", title: "Approve review", position: { x: 900, y: 0 } }),
+    message: "Is the review ready?", approved: "end", declined: "end",
+  });
   const schema = {
-    type: "object", required: ["pr", "publish"],
-    properties: { pr: { type: "integer", title: "Pull request" }, publish: { type: "boolean", title: "Publish" },
+    type: "object", required: ["pr", "publish", "window_end", "priority"],
+    $defs: { utc: { type: "string", format: "date-time", pattern: "Z$" } },
+    properties: { pr: { type: "integer", title: "Pull request" }, publish: { type: "boolean", title: "Publish", default: false },
+      window_end: { $ref: "#/$defs/utc", title: "Window end" }, priority: { enum: [1, "urgent"], title: "Priority" },
       paths: { type: "array", title: "Paths", items: { type: "string" } } },
+  };
+  const checkpointSchema = {
+    type: "object", required: ["schedule", "status"], properties: {
+      schedule: { type: "string", format: "date-time", title: "Scheduled for", default: "2026-12-14T09:30:25-08:00" },
+      status: { title: "Status", oneOf: [{ const: 0, title: "Skip" }, { const: 1, title: "Proceed" }] },
+    },
   };
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await browser.newPage({ timezoneId: "America/Los_Angeles" });
   await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
     <iframe id="builder" src="/editor" style="width:100%;height:900px"></iframe>
     <script>
@@ -219,7 +233,17 @@ test("edits input and output schemas and sends typed values from the start form"
           reply({ type: "workflow.saved", ok: true });
         }
         if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "agent-a", label: "Agent A" }] });
-        if (data.type === "run.start") window.started = data.options;
+        if (data.type === "run.start") {
+          window.started = data.options;
+          reply({ type: "run.result", agentId: "agent-a", action: true, run: {
+            id: "run-a", workflowId: "typed-inputs", title: "Typed inputs", agentId: "agent-a", stepId: "consent",
+            status: "awaiting-input", retries: {}, events: [], checkpoint: {
+              id: "eb09aaf2-7e16-4cb1-85a9-b5112bbe7df1", message: "Is the review ready?",
+              inputSchema: window.saved.steps.find(({ id }) => id === "consent").inputSchema,
+            },
+          } });
+        }
+        if (data.type === "run.checkpoint") window.answered = data;
       });
     </script>
   ` }));
@@ -242,15 +266,36 @@ test("edits input and output schemas and sends typed values from the start form"
   await frame.getByRole("button", { name: "Save workflow" }).click();
   await page.waitForFunction(() => window.saved);
   assert.deepEqual(await page.evaluate(() => window.saved.inputSchema), schema);
+  await frame.getByTestId("rf__node-consent").locator(".step-card").click();
+  await frame.getByText("Checkpoint input schema", { exact: true }).click();
+  await frame.getByRole("textbox", { name: "Checkpoint input schema JSON" }).fill(JSON.stringify(checkpointSchema));
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await page.waitForFunction(() => window.saved.steps.find(({ id }) => id === "consent").inputSchema);
   await frame.getByRole("button", { name: "Run", exact: true }).click();
   const start = frame.getByRole("button", { name: "Start workflow" });
   assert.equal(await start.isDisabled(), true);
   await frame.getByRole("spinbutton", { name: "Pull request" }).fill("2923");
-  await frame.getByRole("combobox", { name: "Publish" }).selectOption("false");
+  assert.equal(await frame.getByRole("combobox", { name: "Publish" }).inputValue(), "false");
+  await frame.getByRole("combobox", { name: "Priority" }).selectOption({ label: "1" });
+  const windowEnd = frame.getByLabel("Window end");
+  assert.equal(await windowEnd.getAttribute("type"), "datetime-local");
+  await windowEnd.fill("2026-12-14T18:00");
   await frame.getByRole("textbox", { name: "Paths" }).fill('["src","tests"]');
   await start.click();
   await page.waitForFunction(() => window.started);
-  assert.deepEqual(await page.evaluate(() => window.started.inputs), { pr: 2923, publish: false, paths: ["src", "tests"] });
+  assert.deepEqual(await page.evaluate(() => window.started.inputs), {
+    pr: 2923, publish: false, paths: ["src", "tests"], window_end: "2026-12-14T18:00:00Z", priority: 1,
+  });
+  const approve = frame.getByRole("button", { name: "Approve and continue" });
+  assert.equal(await approve.isDisabled(), true);
+  const scheduled = frame.getByLabel("Scheduled for");
+  assert.equal(await scheduled.getAttribute("type"), "datetime-local");
+  assert.equal(await scheduled.inputValue(), "2026-12-14T17:30:25");
+  await scheduled.fill("2026-12-14T18:45:12");
+  await frame.getByRole("combobox", { name: "Status" }).selectOption({ label: "Skip" });
+  await approve.click();
+  await page.waitForFunction(() => window.answered);
+  assert.deepEqual(await page.evaluate(() => window.answered.inputs), { schedule: "2026-12-14T18:45:12Z", status: 0 });
 
   await frame.getByTestId("rf__node-agent").locator(".step-card").click();
   await frame.getByText("Output schema", { exact: true }).click();

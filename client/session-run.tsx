@@ -1,13 +1,17 @@
+import type { PluginTheme } from "@getpaseo/plugin";
 import { useAgent, useRpc, type PluginComposerPillItemProps, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
 import { ComposerPill, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Pressable, Text, TextInput, View } from "react-native";
+import { Pressable, Text, TextInput, View, type TextStyle } from "react-native";
 import { answerCheckpoint, getRun, startWorkflow, stopRun } from "../shared/contracts";
-import { isRunning, type RunOptions } from "../shared/run";
-import { inputFields, readInputFields } from "../shared/inputs";
-import { stepTypes, waitsForTurnOnEntry } from "../shared/workflow";
+import { isRunning, type RunOptions, type RunSummary } from "../shared/run";
+import { inputFields, inputFieldText, readInputFields } from "../shared/inputs";
+import { stepTypes, waitsForTurnOnEntry, type InputValues } from "../shared/workflow";
 import { useWorkflows } from "./builder";
+import { InputFrame } from "./input-frame";
+
+type CheckpointAnswer = { choice: "approved" | "declined"; response: string; inputs?: InputValues };
 
 export function SessionRunPill({ openPopover }: PluginComposerPillItemProps) {
   return <ComposerPill icon="Workflow" label="Run workflow" onPress={() => openPopover(SessionRun)} />;
@@ -20,7 +24,6 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const workflows = useWorkflows(host.id);
   const [workflowId, setWorkflowId] = useState<string>();
   const [inputDraft, setInputDraft] = useState<Record<string, string>>({});
-  const [response, setResponse] = useState("");
   const workflow = workflows.data?.find(({ id }) => id === workflowId);
   const lookup = useRpc(getRun);
   const start = useRpc(startWorkflow);
@@ -35,7 +38,7 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   });
   const action = useMutation({
     mutationFn: (request: Pick<RunOptions, "workflowId" | "stepId" | "silent" | "inputs"> | { runId: string }
-      | { runId: string; checkpointId: string; choice: "approved" | "declined"; response: string }) => "checkpointId" in request
+      | ({ runId: string; checkpointId: string } & CheckpointAnswer)) => "checkpointId" in request
         ? answer({ agentId, ...request })
         : "runId" in request ? stop({ agentId, id: request.runId }) : start({ agentId, ...request }),
     onSuccess: async (result) => {
@@ -48,6 +51,7 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const colors = theme.colors;
   const current = run.data;
   const active = current && isRunning(current.status);
+  const checkpoint = current?.status === "awaiting-input" ? current.checkpoint : null;
   const disabled = !available || !run.isSuccess || action.isPending;
   const fields = workflow ? inputFields(workflow) : [];
   const { inputs, missing, error: inputError } = readInputFields(fields, inputDraft, Boolean(workflow?.inputSchema));
@@ -59,20 +63,9 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
     {current && <View style={{ padding: 10, gap: 4, borderRadius: 6, backgroundColor: colors.surface1 }}>
       <Text style={{ color: colors.foreground, fontWeight: "600" }}>{current.title}</Text>
       <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{current.events.at(-1)?.text ?? current.status}</Text>
-      {current.status === "awaiting-input" && current.checkpoint && <>
-        <Text style={{ color: colors.foreground }}>{current.checkpoint.message}</Text>
-        <TextInput accessibilityLabel="Checkpoint response" placeholder="Response" value={response} onChangeText={setResponse}
-          maxLength={4000} multiline style={inputStyle} />
-        {(["approved", "declined"] as const).map((choice) => <Pressable key={choice} accessibilityRole="button"
-          disabled={action.isPending || status !== "idle"} style={{ paddingVertical: 8 }} onPress={() => {
-            if (!current.checkpoint) return;
-            action.mutate({ runId: current.id, checkpointId: current.checkpoint.id, choice, response }, {
-              onSuccess: () => setResponse(""),
-            });
-          }}>
-          <Text style={{ color: colors.accent }}>{choice === "approved" ? "Approve and continue" : "Decline"}</Text>
-        </Pressable>)}
-      </>}
+      {checkpoint && <SessionCheckpoint key={checkpoint.id} checkpoint={checkpoint} colors={colors} inputStyle={inputStyle}
+        disabled={action.isPending || status !== "idle"}
+        answer={(reply) => action.mutate({ runId: current.id, checkpointId: checkpoint.id, ...reply })} />}
       {active && <Pressable accessibilityRole="button" accessibilityState={{ disabled: action.isPending }}
         disabled={action.isPending} onPress={() => action.mutate({ runId: current.id })} style={{ paddingVertical: 8 }}>
         <Text style={{ color: colors.statusDanger }}>Stop workflow</Text>
@@ -99,16 +92,16 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
           <Text style={{ color: colors.accent }}>Change workflow</Text>
         </Pressable>
       </View>}
-      {fields.map(({ name, label, kind, required, description }) => <View key={name} style={{ gap: 4 }}>
-        <Text style={{ color: colors.foreground }}>{label}{required ? " (required)" : ""}</Text>
-        <TextInput accessibilityLabel={label} value={Object.hasOwn(inputDraft, name) ? inputDraft[name] : ""} style={inputStyle}
-          maxLength={workflow?.inputSchema ? 48000 : 4000} multiline={kind === "text" || kind === "json"}
-          inputMode={kind === "number" ? "decimal" : undefined}
-          placeholder={kind === "boolean" ? "true or false" : kind === "json" ? "JSON value" : undefined}
-          autoCapitalize={kind === "text" ? "sentences" : "none"}
-          onChangeText={(value) => setInputDraft((previous) => ({ ...previous, [name]: value }))} />
-        {description && <Text style={{ color: colors.foregroundMuted }}>{description}</Text>}
-      </View>)}
+      {workflow?.inputSchema ? fields.length > 0 && <InputFrame key={workflow.id} schema={workflow.inputSchema} colors={colors} draft={inputDraft}
+        onChange={(name, value) => setInputDraft((previous) => ({ ...previous, [name]: value }))} /> : fields.map((field) => {
+        const { name, label, required } = field;
+        return <View key={name} style={{ gap: 4 }}>
+          <Text style={{ color: colors.foreground }}>{label}{required ? " (required)" : ""}</Text>
+          <TextInput accessibilityLabel={label} value={inputFieldText(field, inputDraft)} style={inputStyle}
+            maxLength={4000} multiline autoCapitalize="sentences"
+            onChangeText={(value) => setInputDraft((previous) => ({ ...previous, [name]: value }))} />
+        </View>;
+      })}
       {inputError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{inputError}</Text>}
       {(workflow?.steps ?? workflows.data)?.map((entry) => {
         const step = "kind" in entry ? entry : undefined;
@@ -133,4 +126,28 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
       })}
     </>}
   </ScrollView>;
+}
+
+function SessionCheckpoint({ checkpoint, colors, inputStyle, disabled, answer }: {
+  checkpoint: NonNullable<RunSummary["checkpoint"]>; colors: PluginTheme["colors"]; inputStyle: TextStyle;
+  disabled: boolean; answer: (reply: CheckpointAnswer) => void;
+}) {
+  const [response, setResponse] = useState("");
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const schema = checkpoint.inputSchema;
+  const fields = inputFields({ inputSchema: schema });
+  const { inputs, missing, error } = readInputFields(fields, draft, Boolean(schema));
+  return <>
+    <Text style={{ color: colors.foreground }}>{checkpoint.message}</Text>
+    {schema ? fields.length > 0 && <InputFrame schema={schema} colors={colors} draft={draft}
+      onChange={(name, value) => setDraft((previous) => ({ ...previous, [name]: value }))} />
+      : <TextInput accessibilityLabel="Checkpoint response" placeholder="Response" value={response} onChangeText={setResponse}
+        maxLength={4000} multiline style={inputStyle} />}
+    {error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{error}</Text>}
+    {(["approved", "declined"] as const).map((choice) => <Pressable key={choice} accessibilityRole="button"
+      disabled={disabled || missing || Boolean(error)} style={{ paddingVertical: 8 }}
+      onPress={() => answer({ choice, response, inputs: schema ? inputs : undefined })}>
+      <Text style={{ color: colors.accent }}>{choice === "approved" ? "Approve and continue" : "Decline"}</Text>
+    </Pressable>)}
+  </>;
 }
