@@ -17,7 +17,7 @@ const project = fileURLToPath(new URL("../", import.meta.url));
 const provider = process.env.WORKFLOWS_LIVE_PROVIDER ?? "codex";
 
 test("Paseo runs two items in parallel with real child agents, then asks for one approval per item", { timeout: 420000 }, async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "workflows-loop-live-"));
+  const directory = await mkdtemp(join(tmpdir(), "workflows-foreach-live-"));
   t.diagnostic(`Isolated test state: ${directory}`);
   const home = join(directory, "daemon");
   const state = join(directory, "workflows");
@@ -28,11 +28,11 @@ test("Paseo runs two items in parallel with real child agents, then asks for one
     inputs: [{ name: "services", label: "Services", required: true }],
     steps: [
       { kind: "start", id: "start", title: "Start", next: "fan" },
-      { kind: "loop", id: "fan", title: "Patch each service", items: "input.services", parallel: true, concurrency: 2,
+      { kind: "foreach", id: "fan", title: "Patch each service", items: "input.services", parallel: true, concurrency: 2,
         each: "patch", next: "review" },
       { kind: "delegate", id: "patch", title: "Patch", outputs: ["branch"], maxRetries: 1, next: "fan",
         input: "This is a synthetic test. Use no tools. The branch value is exactly fix-{{step.fan.item}}." },
-      { kind: "loop", id: "review", title: "Review each patch", items: "step.fan.results", each: "approve", next: "end" },
+      { kind: "foreach", id: "review", title: "Review each patch", items: "step.fan.results", each: "approve", next: "end" },
       { kind: "checkpoint", id: "approve", title: "Approve merge", approved: "review", declined: "review",
         message: "Merge {{step.review.item.value}} from {{step.review.item.branch}}? ({{step.review.item.status}})" },
       { kind: "end", id: "end", title: "End" },
@@ -61,9 +61,9 @@ test("Paseo runs two items in parallel with real child agents, then asks for one
   const { serverId } = JSON.parse(await remote("status", "--json"));
   assert.equal(JSON.parse(await remote("plugin", "install", project, "--json")).status, "running");
   const workspace = JSON.parse(await remote("workspace", "create", "--isolation", "local", "--path", cwd,
-    "--title", "Loop live test", "--json"));
+    "--title", "For each live test", "--json"));
   const agent = JSON.parse(await remote("agent", "run", "--provider", provider, "--workspace", workspace.workspaceId,
-    "--title", "Loop lead agent", "--wait-timeout", "40s", "--json", "Reply only READY. Use no tools."));
+    "--title", "For each lead agent", "--wait-timeout", "40s", "--json", "Reply only READY. Use no tools."));
   assert(agent.agentId);
 
   browser = await chromium.launch({ channel: "chrome" });

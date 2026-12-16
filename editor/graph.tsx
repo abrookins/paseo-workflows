@@ -26,7 +26,7 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({ data: { step, retryCou
     decision: "Luna · judge a turn",
     retry: step.kind === "retry" && step.corrections ? "Generate corrections" : "Send retry instructions",
     checkpoint: "Wait for your decision",
-    loop: step.kind !== "loop" || !step.items ? "Choose a list"
+    foreach: step.kind !== "foreach" || !step.items ? "Choose a list"
       : readyResults !== undefined ? `${readyResults} ${readyResults === 1 ? "item" : "items"} done`
         : step.parallel ? `Run up to ${step.concurrency ?? defaultConcurrency} items at once from ${step.items}`
           : `Repeat for each item in ${step.items}`,
@@ -216,7 +216,7 @@ export function Graph({ workflow, selected, selectedRoute, select, edit, connect
       data: { step, retryCount: step.kind === "retry" ? step.maxRetries ?? defaultRetries : 0,
         readyResults: step.kind === "await" && subagentRun
           ? step.delegates.filter((id) => subagentStatus(subagentRun, id) === "Done").length
-          : step.kind === "loop" && step.parallel && subagentRun ? parallelProgress(subagentRun, step.each) : undefined,
+          : step.kind === "foreach" && step.parallel && subagentRun ? parallelProgress(subagentRun, step.each) : undefined,
         subagents: group ? { group, selected, select, run: subagentRun } : undefined },
       selected: !group && step.id === selected,
       selectable: !group, draggable: group ? false : undefined,

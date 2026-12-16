@@ -18,7 +18,7 @@ function patchWorkflow(extra = {}) {
     inputs: [{ name: "services", label: "Services", required: true }],
     steps: [
       { kind: "start", id: "start", title: "Start", next: "loop" },
-      { kind: "loop", id: "loop", title: "Each service", items: "input.services", each: "patch", next: "end" },
+      { kind: "foreach", id: "loop", title: "Each service", items: "input.services", each: "patch", next: "end" },
       { kind: "agent", id: "patch", title: "Patch", mode: "send", next: "approve",
         input: "Patch {{step.loop.item}} ({{step.loop.index}} of {{step.loop.total}})." },
       { kind: "checkpoint", id: "approve", title: "Approve merge", message: "Merge {{step.loop.item}}?",
@@ -31,7 +31,7 @@ function patchWorkflow(extra = {}) {
 }
 
 function fixture(t, workflow = patchWorkflow()) {
-  const directory = mkdtempSync(join(tmpdir(), "workflows-loop-"));
+  const directory = mkdtempSync(join(tmpdir(), "workflows-foreach-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const messages = [];
   const stops = [];
@@ -166,7 +166,7 @@ test("repeats over a list that an earlier step produced and relaunches delegates
       { kind: "start", id: "start", title: "Start", next: "find" },
       { kind: "agent", id: "find", title: "Find", mode: "send", input: "List the services.", next: "loop",
         outputSchema: { type: "object", properties: { services: { type: "array" } }, required: ["services"] } },
-      { kind: "loop", id: "loop", title: "Each service", items: "step.find.services", each: "check", next: "end" },
+      { kind: "foreach", id: "loop", title: "Each service", items: "step.find.services", each: "check", next: "end" },
       { kind: "delegate", id: "check", title: "Check", input: "Check {{step.loop.item}}.", outputs: ["status"], next: "wait" },
       { kind: "await", id: "wait", title: "Wait", delegates: ["check"], next: "report" },
       { kind: "agent", id: "report", title: "Report", mode: "send", input: "{{step.loop.item}}: {{step.check.status}}", next: "loop" },
@@ -186,7 +186,7 @@ test("stops a delegate the previous item left running", async (t) => {
     id: "fire", title: "Fire", defaultRetries: 3, inputs: [{ name: "services", label: "Services" }],
     steps: [
       { kind: "start", id: "start", title: "Start", next: "loop" },
-      { kind: "loop", id: "loop", title: "Each service", items: "input.services", each: "notify", next: "end" },
+      { kind: "foreach", id: "loop", title: "Each service", items: "input.services", each: "notify", next: "end" },
       { kind: "delegate", id: "notify", title: "Notify", input: "Notify {{step.loop.item}}.", next: "work" },
       { kind: "agent", id: "work", title: "Work", mode: "send", input: "Work on {{step.loop.item}}.", next: "loop" },
       { kind: "end", id: "end", title: "End" },
@@ -208,7 +208,7 @@ test("ends a run whose loops never wait for an agent", async () => {
   assert.match(result.events.at(-1).text, /loop limit/);
 });
 
-test("routes, arranges and preflights a Loop step", () => {
+test("routes, arranges and preflights a For each step", () => {
   const workflow = patchWorkflow();
   const loop = workflow.steps.find(({ id }) => id === "loop");
   assert.deepEqual(routes(loop), [
@@ -221,7 +221,7 @@ test("routes, arranges and preflights a Loop step", () => {
   assert.equal(place("end").y, 0);
   assert.notEqual(place("patch").y, 0);
   assert.equal(routes(removeStep(workflow, "patch").steps.find(({ id }) => id === "loop"))[0].target, null);
-  const created = stepTypes.loop.create({ id: "new", title: "Loop", position: { x: 0, y: 0 } });
+  const created = stepTypes.foreach.create({ id: "new", title: "For each", position: { x: 0, y: 0 } });
   assert.equal(workflowSchema.safeParse({ ...workflow, steps: [...workflow.steps, created] }).success, true);
 
   const errors = (change) => preflight({ ...workflow, steps: workflow.steps.map((step) => ({ ...step, ...change(step) })) })
@@ -241,11 +241,11 @@ function fanOutWorkflow(change = {}) {
     inputs: [{ name: "services", label: "Services", required: true }],
     steps: [
       { kind: "start", id: "start", title: "Start", next: "fan" },
-      { kind: "loop", id: "fan", title: "Patch each service", items: "input.services", parallel: true, concurrency: 2,
+      { kind: "foreach", id: "fan", title: "Patch each service", items: "input.services", parallel: true, concurrency: 2,
         each: "patch", next: "review", ...change },
       { kind: "delegate", id: "patch", title: "Patch", outputs: ["branch"], maxRetries: 1, next: "fan",
         input: "Patch {{step.fan.item}} ({{step.fan.index}} of {{step.fan.total}})." },
-      { kind: "loop", id: "review", title: "Review each patch", items: "step.fan.results", each: "approve", next: "end" },
+      { kind: "foreach", id: "review", title: "Review each patch", items: "step.fan.results", each: "approve", next: "end" },
       { kind: "checkpoint", id: "approve", title: "Approve merge", approved: "review", declined: "review",
         message: "Merge {{step.review.item.value}} from {{step.review.item.branch}}? ({{step.review.item.status}})" },
       { kind: "end", id: "end", title: "End" },

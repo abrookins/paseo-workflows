@@ -11,7 +11,7 @@ const descriptions: Record<StepKind, string> = {
   decision: "Judge the completed agent turn and follow the selected outcome.",
   retry: "Continue with the active agent, up to the retry limit.",
   checkpoint: "Pause the run until you approve or decline.",
-  loop: "Repeat the steps on its Each item route once for every item in a list.",
+  foreach: "Repeat the steps on its Each item route once for every item in a list.",
   end: "Complete the workflow.",
 };
 
@@ -127,7 +127,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
         <StepSchemaEditor key={step.id} step={step} draft={stepSchemaDraft} edit={editStepSchema} />
         {step.inputSchema && <p className="help">Reference an answer as { `{{step.${step.id}.name}}` }.</p>}
       </>}
-      {step.kind === "loop" && <>
+      {step.kind === "foreach" && <>
         <label className="field">List to repeat over<input value={step.items} maxLength={120} list="loop-lists"
           placeholder="input.services" onChange={(event) => update({ ...step, items: event.target.value.trim() }, event.currentTarget)} /></label>
         <datalist id="loop-lists">{listSources(workflow).map((name) => <option key={name} value={name} />)}</datalist>
@@ -140,7 +140,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
             onChange={(event) => update({ ...step, concurrency: Math.max(1, Math.min(20, readCount(event.target.value) ?? defaultConcurrency)) },
               event.currentTarget)} /></label>
           <p className="help">Connect Each item to one Delegate step that routes back to this step. Each item gets its own child agent, and a failed item does not stop the others.</p>
-          <p className="help">After the list is finished, { `{{step.${step.id}.results}}` } holds one entry per item with its value, status and the Delegate’s results. Repeat over it with another Loop step to approve items one by one.</p>
+          <p className="help">After the list is finished, { `{{step.${step.id}.results}}` } holds one entry per item with its value, status and the Delegate’s results. Repeat over it with another For each step to approve items one by one.</p>
         </> : <p className="help">Connect the last step for each item back to this step. Results, approvals and retries from one item are cleared before the next.</p>}
       </>}
       {step.kind === "decision" && <>
@@ -164,7 +164,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
     </div>
     {links.length > 0 && <div className="section">
       <div className="section-head">
-        <h3>{step.kind === "decision" ? "Outcomes" : step.kind === "loop" ? "Routes" : "Next step"}</h3>
+        <h3>{step.kind === "decision" ? "Outcomes" : step.kind === "foreach" ? "Routes" : "Next step"}</h3>
         {step.kind === "decision" && <button className="button small" type="button" disabled={step.outcomes.length >= 20}
           onClick={() => update({ ...step, outcomes: [...step.outcomes, {
             id: newId(), label: "New outcome", target: null,

@@ -54,7 +54,7 @@ export async function simulate(workflow: Workflow, options: z.output<typeof simu
       }
       const step = workflow.steps.find(({ id }) => id === run.stepId);
       const awaited = step?.kind === "await" ? step.delegates
-        : step?.kind === "loop" && step.parallel && step.each ? [step.each] : undefined;
+        : step?.kind === "foreach" && step.parallel && step.each ? [step.each] : undefined;
       if (awaited) {
         const pending = Object.keys(run.delegates).find((key) =>
           awaited.includes(delegateStepId(key)) && run.delegates[key].status === "running");
