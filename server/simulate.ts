@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { checkpointReplySchema, runOptionsSchema, type StoredRun } from "../shared/run.ts";
-import type { Workflow } from "../shared/workflow.ts";
+import { delegateStepId, type Workflow } from "../shared/workflow.ts";
 import type { Turn } from "./evidence.ts";
 import { Runner, type AgentPort } from "./runner.ts";
 
@@ -53,13 +53,16 @@ export async function simulate(workflow: Workflow, options: z.output<typeof simu
         continue;
       }
       const step = workflow.steps.find(({ id }) => id === run.stepId);
-      if (step?.kind === "await") {
-        const pending = step.delegates.find((id) => run.delegates[id]?.status === "running");
+      const awaited = step?.kind === "await" ? step.delegates
+        : step?.kind === "foreach" && step.parallel && step.each ? [step.each] : undefined;
+      if (awaited) {
+        const pending = Object.keys(run.delegates).find((key) =>
+          awaited.includes(delegateStepId(key)) && run.delegates[key].status === "running");
         if (!pending) break;
         const task = run.delegates[pending];
         const message = childMessages.get(task.agentId)!;
-        const delegate = workflow.steps.find((candidate) => candidate.id === pending);
-        const supplied = options.delegateTurns[pending]?.[task.attempt - 1];
+        const delegate = workflow.steps.find((candidate) => candidate.id === delegateStepId(pending));
+        const supplied = (options.delegateTurns[pending] ?? options.delegateTurns[delegateStepId(pending)])?.[task.attempt - 1];
         if (delegate?.kind === "delegate" && delegate.outputSchema && supplied === undefined) break;
         const names = delegate?.kind === "delegate" ? delegate.outputs ?? [] : [];
         const outputs = Object.fromEntries(names.map((name) => [name, `Simulated ${name}`]));

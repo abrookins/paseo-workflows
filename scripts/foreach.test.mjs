@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { arrangeWorkflow, preflight } from "../shared/authoring.ts";
+import { arrangeWorkflow, preflight, renderText } from "../shared/authoring.ts";
 import { runOptionsSchema } from "../shared/run.ts";
 import { loopRoutes, removeStep, routes, setRoute, stepTypes, workflowSchema } from "../shared/workflow.ts";
 import { Runner } from "../server/runner.ts";
@@ -35,12 +35,13 @@ function fixture(t, workflow = patchWorkflow()) {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const messages = [];
   const stops = [];
+  const launches = [];
   let latest = null;
   const agent = {
     async snapshot() { return { turnId: null, blocked: false, title: "Loop session" }; },
     async latestTurn() { return latest; },
     async send(text, id) { messages.push({ text, id }); },
-    async launchDelegate() {},
+    async launchDelegate(request) { launches.push(request); },
     async stopDelegate(id) { stops.push(id); },
   };
   const judge = { async decide() { return { outcomeId: "pass" }; }, async corrections(message) { return message; } };
@@ -54,7 +55,16 @@ function fixture(t, workflow = patchWorkflow()) {
   };
   let runner = open();
   return {
-    workflow, messages, stops, agent,
+    workflow, messages, stops, launches, agent,
+    async finish(task, outputs, outcome = "completed") {
+      const id = `${task.agentId}-turn`;
+      const turn = { id, items: [
+        { type: "user_message", text: task.text, clientMessageId: task.messageId },
+        { type: "assistant_message", text: ["```json", JSON.stringify(outputs), "```"].join("\n") },
+      ] };
+      await runner.delegateEnded(agentId, task.agentId, id, outcome, { async latestTurn() { return turn; } }, agent);
+      return runner.get(agentId);
+    },
     get runner() { return runner; },
     get store() { return store; },
     restart() { runner.close(); runner = open(); },
@@ -223,4 +233,91 @@ test("routes, arranges and preflights a For each step", () => {
     ['Connect the last step for each item back to "Each service".']);
   assert.deepEqual(errors((step) => step.id === "merge" ? { input: "Merge {{step.loop.name}}." } : {}),
     ['"Merge" refers to undeclared value step.loop.name.']);
+});
+
+function fanOutWorkflow(change = {}) {
+  return arrangeWorkflow({
+    id: "fan-out", title: "Patch in parallel", defaultRetries: 3,
+    inputs: [{ name: "services", label: "Services", required: true }],
+    steps: [
+      { kind: "start", id: "start", title: "Start", next: "fan" },
+      { kind: "foreach", id: "fan", title: "Patch each service", items: "input.services", parallel: true, concurrency: 2,
+        each: "patch", next: "review", ...change },
+      { kind: "delegate", id: "patch", title: "Patch", outputs: ["branch"], maxRetries: 1, next: "fan",
+        input: "Patch {{step.fan.item}} ({{step.fan.index}} of {{step.fan.total}})." },
+      { kind: "foreach", id: "review", title: "Review each patch", items: "step.fan.results", each: "approve", next: "end" },
+      { kind: "checkpoint", id: "approve", title: "Approve merge", approved: "review", declined: "review",
+        message: "Merge {{step.review.item.value}} from {{step.review.item.branch}}? ({{step.review.item.status}})" },
+      { kind: "end", id: "end", title: "End" },
+    ],
+  });
+}
+
+test("runs items in parallel up to the limit, retries a failed item, and keeps results in list order", async (t) => {
+  const f = fixture(t, fanOutWorkflow());
+  assert.deepEqual(preflight(f.workflow), []);
+  const started = await f.start({ services: "api\nbilling\nsearch" });
+  assert.equal(started.status, "waiting");
+  assert.equal(started.stepId, "fan");
+  assert.deepEqual(f.launches.map(({ text }) => text.split("\n")[0]), ["Patch api (1 of 3).", "Patch billing (2 of 3)."]);
+
+  await f.finish(f.launches[1], {}, "failed");
+  assert.equal(f.launches.length, 3);
+  assert.equal(f.launches[2].text.split("\n")[0], "Patch billing (2 of 3).");
+  assert.equal(f.runner.get(agentId).delegates["patch#1"].attempt, 2);
+
+  await f.finish(f.launches[0], { branch: "fix-api" });
+  assert.equal(f.launches[3].text.split("\n")[0], "Patch search (3 of 3).");
+  await f.finish(f.launches[3], { branch: "fix-search" });
+  assert.equal(f.runner.get(agentId).status, "waiting");
+  const run = await f.finish(f.launches[2], {}, "failed");
+  assert.equal(f.launches.length, 4);
+  assert.deepEqual(run.results.fan, { total: 3, completed: 2, failed: 1, results: [
+    { branch: "fix-api", value: "api", status: "completed" },
+    { value: "billing", status: "failed" },
+    { branch: "fix-search", value: "search", status: "completed" },
+  ] });
+  assert.equal(run.status, "awaiting-input");
+  assert.equal(run.checkpoint.message, "Merge api from fix-api? (completed)");
+  assert.equal((await f.answer("approved")).checkpoint.message, "Merge billing from ? (failed)");
+});
+
+test("stops the running items when the run is stopped", async (t) => {
+  const f = fixture(t, fanOutWorkflow());
+  const run = await f.start({ services: "api\nbilling\nsearch" });
+  const stopped = f.runner.stop(agentId, run.id);
+  await f.runner.stopDelegates(stopped, f.agent);
+  assert.deepEqual(f.stops, f.launches.map((task) => task.agentId));
+  await f.finish(f.launches[0], { branch: "late" });
+  assert.equal(f.launches.length, 2);
+  assert.equal(f.runner.get(agentId).status, "stopped");
+});
+
+test("simulates a parallel loop followed by one approval per result", async () => {
+  const result = await simulate(fanOutWorkflow(), simulationSchema.parse({
+    inputs: { services: "api\nbilling\nsearch" }, checkpoints: [{ choice: "approved" }, { choice: "declined" }, { choice: "approved" }],
+  }));
+  assert.equal(result.status, "completed");
+  assert(result.events.some(({ text }) => text === "Running 3 items, up to 2 at a time."));
+  assert(result.events.some(({ text }) => text === "Finished all 3 items: 3 completed, 0 failed."));
+  assert.deepEqual(result.events.flatMap(({ checkpoint }) => checkpoint?.receipt ? [checkpoint.receipt.scope] : []), [
+    "Merge api from Simulated branch? (completed)", "Merge billing from Simulated branch? (completed)",
+    "Merge search from Simulated branch? (completed)",
+  ]);
+  const empty = await simulate(fanOutWorkflow(), simulationSchema.parse({ inputs: { services: "," } }));
+  assert.equal(empty.status, "completed");
+  assert.equal(empty.events.filter(({ text }) => text === "The list is empty. Skipping its steps.").length, 2);
+});
+
+test("preflights a parallel loop and reads nested values from an item", () => {
+  const errors = (workflow) => preflight(workflow).filter(({ severity }) => severity === "error").map(({ message }) => message);
+  const shape = 'To run "Patch each service" in parallel, connect Each item to one Delegate step that routes back to it.';
+  assert.deepEqual(errors(fanOutWorkflow({ each: "approve" })), [shape]);
+  const chained = fanOutWorkflow();
+  chained.steps.find(({ id }) => id === "patch").next = "review";
+  assert.deepEqual(errors(chained), [shape]);
+  assert.deepEqual(errors(fanOutWorkflow({ parallel: false })), ['"Review each patch" repeats over undeclared value step.fan.results.']);
+  assert.throws(() => fanOutWorkflow({ concurrency: 21 }), /expected number to be <=20/);
+  assert.equal(renderText("{{step.l.item.name}}/{{step.l.item.owner.team}}/{{step.l.item.missing}}", {},
+    { l: { item: { name: "api", owner: { team: "core" } } } }), "api/core/");
 });

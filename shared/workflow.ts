@@ -43,7 +43,10 @@ const variants = [
     corrections: z.boolean(), message: z.string().max(20000), exhausted: next.optional(),
   }),
   node.extend({ kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next, inputSchema: inputSchema.optional() }),
-  node.extend({ kind: z.literal("foreach"), items: z.string().max(120), each: next, next }),
+  node.extend({
+    kind: z.literal("foreach"), items: z.string().max(120), each: next, next,
+    parallel: z.boolean().optional(), concurrency: z.number().int().min(1).max(20).optional(),
+  }),
   node.extend({ kind: z.literal("end") }),
 ] as const;
 export const stepSchema = z.discriminatedUnion("kind", variants);
@@ -126,7 +129,13 @@ export const stepTypes: { [K in StepKind]: StepType<K> } = {
 
 export const defaultRetryMessage = "Continue from your last turn. Address the remaining work and show the evidence before stopping.";
 export const editableKinds = ["agent", "delegate", "await", "decision", "retry", "checkpoint", "foreach"] as const;
-export const loopFields = ["item", "index", "total"];
+export const defaultConcurrency = 5;
+/** A parallel loop keeps one child agent per item, keyed by its Delegate step and the item's position. */
+export const delegateKey = (stepId: string, index: number) => `${stepId}#${index}`;
+export const delegateStepId = (key: string) => key.split("#")[0];
+export function loopFields(step: ForeachStep) {
+  return step.parallel ? ["item", "index", "total", "results", "completed", "failed"] : ["item", "index", "total"];
+}
 export const maxLoopItems = 100;
 
 export function createWorkflow(id: string, title: string): Workflow {

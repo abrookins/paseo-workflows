@@ -139,13 +139,13 @@ function compactLayout(workflow: Workflow, loops: Set<string>, rank: (id: string
   }) };
 }
 
-const variable = /\{\{\s*((?:input|approval)\.[\w-]+|step\.[\w-]+\.[\w-]+)\s*\}\}/g;
+const variable = /\{\{\s*((?:input|approval)\.[\w-]+|step\.[\w-]+\.[\w-]+(?:\.[\w-]+)*)\s*\}\}/g;
 const listReference = /^(?:input\.[\w-]+|step\.[\w-]+\.[\w-]+)$/;
 
 export function renderText(text: string, inputs: InputValues, results: Record<string, InputValues>,
   format?: (name: string, value: InputValue) => string, approvals: InputValues = {}) {
   const rendered = text.replace(variable, (_, name: string) => {
-    const [kind, id, field] = name.split(".");
+    const [kind, id, field, ...path] = name.split(".");
     if (kind === "approval") {
       const receipt = Object.hasOwn(approvals, id) ? approvals[id] : null;
       return format ? format(name, receipt) : inputText(receipt);
@@ -153,7 +153,9 @@ export function renderText(text: string, inputs: InputValues, results: Record<st
     const values = kind === "input" ? inputs : Object.hasOwn(results, id) ? results[id] : {};
     const key = kind === "input" ? id : field;
     if (!Object.hasOwn(values, key)) throw new Error(`No value is available for ${name}.`);
-    const value = values[key];
+    // A missing property inside a value renders as blank, so one item without a field does not stop the run.
+    const value = path.reduce<InputValue>((current, part) => current && typeof current === "object" && !Array.isArray(current)
+      && Object.hasOwn(current, part) ? current[part] : "", values[key]);
     return format ? format(name, value) : inputText(value);
   });
   if (!format && rendered.length > 50000) throw new Error("The rendered step text exceeds 50,000 characters.");
@@ -187,7 +189,7 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
     const producesField = (producer?.kind === "agent" || producer?.kind === "delegate") &&
       (producer.outputSchema ? Object.hasOwn(producer.outputSchema.properties ?? {}, field) : producer.outputs?.includes(field));
     const declared = kind === "input" ? inputs.has(source) : producesField
-      || producer?.kind === "foreach" && loopFields.includes(field)
+      || producer?.kind === "foreach" && loopFields(producer).includes(field)
       || producer?.kind === "checkpoint" && (["choice", "response"].includes(field)
         || Object.hasOwn(producer.inputSchema?.properties ?? {}, field));
     return { kind, source, producer, producesField, declared };
@@ -228,7 +230,12 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
       else if (!listReference.test(step.items) || !reference(step.items).declared) {
         error(`"${step.title}" repeats over undeclared value ${step.items}.`);
       }
-      if (step.each && !loopBody(workflow, step).returns) error(`Connect the last step for each item back to "${step.title}".`);
+      const first = step.each ? steps.get(step.each) : undefined;
+      if (step.parallel) {
+        if (step.each && (first?.kind !== "delegate" || first.next !== step.id)) {
+          error(`To run "${step.title}" in parallel, connect Each item to one Delegate step that routes back to it.`);
+        }
+      } else if (step.each && !loopBody(workflow, step).returns) error(`Connect the last step for each item back to "${step.title}".`);
     }
     for (const [, name] of text.matchAll(variable)) {
       const { kind, source, producer, producesField, declared } = reference(name);
