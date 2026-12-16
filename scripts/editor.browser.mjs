@@ -188,6 +188,51 @@ test("edits input and output schemas and sends typed values from the start form"
   assert.deepEqual(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "agent").outputSchema), outputSchema);
 });
 
+test("explains judge verdicts in the live run log", { timeout: 15000 }, async (t) => {
+  const workflow = createWorkflow("verdicts", "Verdicts");
+  const decision = workflow.steps.find(({ kind }) => kind === "decision");
+  decision.title = "Check review evidence";
+  decision.outcomes[0].description = "The agent showed passing test output.";
+  const run = {
+    id: "run-1", workflowId: workflow.id, title: "Verdicts", agentId: "agent-a", stepId: "end", status: "completed",
+    retries: {}, delegates: {}, events: [
+      { time: "2026-01-01T00:00:00.000Z", text: "Agent turn completed.", stepId: "agent", turnId: "turn-1" },
+      { time: "2026-01-01T00:00:01.000Z", text: "Check review evidence → Pass (30%)", stepId: "decision", turnId: "turn-1",
+        outcome: { id: "pass", label: "Pass", confidence: 0.3 }, nextStepId: "end" },
+    ],
+  };
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:900px"></iframe>
+    <script>
+      window.addEventListener("message", ({ data, source }) => {
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} });
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "agent-a", label: "Agent A" }] });
+        if (data.type === "run.get") reply({ type: "run.result", agentId: "agent-a", run: ${JSON.stringify(run)} });
+      });
+    </script>
+  ` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  await frame.getByRole("button", { name: "Run", exact: true }).click();
+  const log = frame.locator("ol.run-history");
+  const verdict = log.getByRole("listitem").filter({ hasText: "Pass (30%)" });
+  await verdict.waitFor();
+  assert.equal(await log.getByText("Why?").count(), 1);
+  const reason = verdict.getByText("The agent showed passing test output.");
+  assert.equal(await reason.isVisible(), false);
+  await verdict.getByText("Why?").click();
+  await reason.waitFor();
+  await verdict.getByText("Next step: End").waitFor();
+  await verdict.getByText("open History, select this event").waitFor();
+});
+
 test("keeps unsaved edits marked during a save and asks before deleting", { timeout: 15000 }, async (t) => {
   const workflow = createWorkflow("delete-example", "Example workflow");
   const browser = await chromium.launch({ channel: "chrome" });

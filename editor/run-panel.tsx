@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { isRunning, runSummarySchema, type RunSummary } from "../shared/run";
+import { isRunning, runSummarySchema, type RunEvent, type RunSummary } from "../shared/run";
 import { stepTypes, waitsForTurnOnEntry, type Workflow } from "../shared/workflow";
 import { preflight } from "../shared/authoring";
 import { inputFields, readInputFields } from "../shared/inputs";
@@ -143,10 +143,24 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
           send({ type: "run.checkpoint", agentId, runId: active.id, checkpointId: active.checkpoint?.id, choice, response });
         }} />}
       <ol className="run-history" aria-live="polite">
-        {active.events.map((entry, index) => <li key={index}>{entry.text}</li>)}
+        {active.events.map((entry, index) => <li key={index}>{entry.text}
+          {entry.outcome && <Verdict workflow={workflow} event={entry} />}</li>)}
       </ol>
     </div>}
   </>;
+}
+
+function Verdict({ workflow, event }: { workflow: Workflow; event: RunEvent }) {
+  const step = workflow.steps.find(({ id }) => id === event.stepId);
+  const outcome = step?.kind === "decision"
+    ? step.outcomes.find(({ id, label }) => id === event.outcome?.id && label === event.outcome.label) : undefined;
+  const next = workflow.steps.find(({ id }) => id === event.nextStepId);
+  return <details className="verdict">
+    <summary>Why?</summary>
+    {outcome?.description && <p>{outcome.description}</p>}
+    {next && <p>Next step: {next.title || stepTypes[next.kind].label}</p>}
+    <p className="help">Luna returns only the outcome and its confidence. To see the evidence it judged and ask for an explanation, open History, select this event, and use Review decision.</p>
+  </details>;
 }
 
 function CheckpointPrompt({ prompt, disabled, answer }: {
