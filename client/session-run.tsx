@@ -1,17 +1,17 @@
-import type { PluginTheme } from "@getpaseo/plugin";
 import { useAgent, useRpc, type PluginComposerPillItemProps, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
 import { ComposerPill, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Pressable, Text, TextInput, View, type TextStyle } from "react-native";
-import { answerCheckpoint, getRun, startWorkflow, stopRun } from "../shared/contracts";
-import { isRunning, type RunOptions, type RunSummary } from "../shared/run";
+import { Pressable, Text, TextInput, View } from "react-native";
+import { answerCheckpoint, getRun, retryWorkflowDecision, startWorkflow, stopRun } from "../shared/contracts";
+import { isRunning, type RunOptions } from "../shared/run";
 import { inputFields, inputFieldText, readInputFields } from "../shared/inputs";
-import { stepTypes, waitsForTurnOnEntry, type InputValues } from "../shared/workflow";
+import { stepTypes, waitsForTurnOnEntry } from "../shared/workflow";
 import { useWorkflows } from "./builder";
 import { InputFrame } from "./input-frame";
 
-type CheckpointAnswer = { choice: "approved" | "declined"; response: string; inputs?: InputValues };
+import { SessionCheckpoint, type CheckpointAnswer } from "./checkpoint";
+import { PendingRuns } from "./run-action";
 
 export function SessionRunPill({ openPopover }: PluginComposerPillItemProps) {
   return <ComposerPill icon="Workflow" label="Run workflow" onPress={() => openPopover(SessionRun)} />;
@@ -23,12 +23,14 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const available = running || status === "idle";
   const workflows = useWorkflows(host.id);
   const [workflowId, setWorkflowId] = useState<string>();
+  const [showPending, setShowPending] = useState(false);
   const [inputDraft, setInputDraft] = useState<Record<string, string>>({});
   const workflow = workflows.data?.find(({ id }) => id === workflowId);
   const lookup = useRpc(getRun);
   const start = useRpc(startWorkflow);
   const stop = useRpc(stopRun);
   const answer = useRpc(answerCheckpoint);
+  const retry = useRpc(retryWorkflowDecision);
   const queryClient = useQueryClient();
   const queryKey = ["workflow-session-run", host.id, agentId];
   const run = useQuery({
@@ -38,9 +40,11 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   });
   const action = useMutation({
     mutationFn: (request: Pick<RunOptions, "workflowId" | "stepId" | "silent" | "inputs"> | { runId: string }
+      | { runId: string; turnId: string; stepId: string }
       | ({ runId: string; checkpointId: string } & CheckpointAnswer)) => "checkpointId" in request
         ? answer({ agentId, ...request })
-        : "runId" in request ? stop({ agentId, id: request.runId }) : start({ agentId, ...request }),
+        : "turnId" in request ? retry({ agentId, ...request })
+          : "runId" in request ? stop({ agentId, id: request.runId }) : start({ agentId, ...request }),
     onSuccess: async (result) => {
       await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, result);
@@ -52,20 +56,29 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const current = run.data;
   const active = current && isRunning(current.status);
   const checkpoint = current?.status === "awaiting-input" ? current.checkpoint : null;
+  const decisionRetry = current?.decisionRetry;
   const disabled = !available || !run.isSuccess || action.isPending;
   const fields = workflow ? inputFields(workflow) : [];
   const { inputs, missing, error: inputError } = readInputFields(fields, inputDraft, Boolean(workflow?.inputSchema));
   const inputStyle = { color: colors.foreground, backgroundColor: colors.surface2, padding: 8, borderRadius: 6, minHeight: 44 };
   const hint = status === null ? "Loading session…" : "This session isn’t ready to run a workflow.";
 
+  if (showPending) return <PendingRuns host={host} theme={theme} close={() => setShowPending(false)} />;
   return <ScrollView style={{ maxHeight: 360, backgroundColor: colors.surface0 }} contentContainerStyle={{ padding: 12, gap: 8 }}>
     <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>Run in this session</Text>
+    <Pressable accessibilityRole="button" onPress={() => setShowPending(true)} style={{ paddingVertical: 8 }}>
+      <Text style={{ color: colors.accent }}>Pending workflow actions</Text>
+    </Pressable>
     {current && <View style={{ padding: 10, gap: 4, borderRadius: 6, backgroundColor: colors.surface1 }}>
       <Text style={{ color: colors.foreground, fontWeight: "600" }}>{current.title}</Text>
       <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{current.events.at(-1)?.text ?? current.status}</Text>
       {checkpoint && <SessionCheckpoint key={checkpoint.id} checkpoint={checkpoint} colors={colors} inputStyle={inputStyle}
-        disabled={action.isPending || status !== "idle"}
+        disabled={action.isPending || (status !== "idle" && status !== "closed")}
         answer={(reply) => action.mutate({ runId: current.id, checkpointId: checkpoint.id, ...reply })} />}
+      {decisionRetry && <Pressable accessibilityRole="button" disabled={action.isPending}
+        onPress={() => action.mutate({ runId: current.id, ...decisionRetry })} style={{ paddingVertical: 8 }}>
+        <Text style={{ color: colors.accent }}>Retry decision</Text>
+      </Pressable>}
       {active && <Pressable accessibilityRole="button" accessibilityState={{ disabled: action.isPending }}
         disabled={action.isPending} onPress={() => action.mutate({ runId: current.id })} style={{ paddingVertical: 8 }}>
         <Text style={{ color: colors.statusDanger }}>Stop workflow</Text>
@@ -126,28 +139,4 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
       })}
     </>}
   </ScrollView>;
-}
-
-function SessionCheckpoint({ checkpoint, colors, inputStyle, disabled, answer }: {
-  checkpoint: NonNullable<RunSummary["checkpoint"]>; colors: PluginTheme["colors"]; inputStyle: TextStyle;
-  disabled: boolean; answer: (reply: CheckpointAnswer) => void;
-}) {
-  const [response, setResponse] = useState("");
-  const [draft, setDraft] = useState<Record<string, string>>({});
-  const schema = checkpoint.inputSchema;
-  const fields = inputFields({ inputSchema: schema });
-  const { inputs, missing, error } = readInputFields(fields, draft, Boolean(schema));
-  return <>
-    <Text style={{ color: colors.foreground }}>{checkpoint.message}</Text>
-    {schema ? fields.length > 0 && <InputFrame schema={schema} colors={colors} draft={draft}
-      onChange={(name, value) => setDraft((previous) => ({ ...previous, [name]: value }))} />
-      : <TextInput accessibilityLabel="Checkpoint response" placeholder="Response" value={response} onChangeText={setResponse}
-        maxLength={4000} multiline style={inputStyle} />}
-    {error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{error}</Text>}
-    {(["approved", "declined"] as const).map((choice) => <Pressable key={choice} accessibilityRole="button"
-      disabled={disabled || missing || Boolean(error)} style={{ paddingVertical: 8 }}
-      onPress={() => answer({ choice, response, inputs: schema ? inputs : undefined })}>
-      <Text style={{ color: colors.accent }}>{choice === "approved" ? "Approve and continue" : "Decline"}</Text>
-    </Pressable>)}
-  </>;
 }

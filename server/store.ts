@@ -149,18 +149,24 @@ export class Store {
     return run;
   }
 
-  restore() {
-    const recovered: StoredRun[] = [];
+  *currentRuns() {
     for (const file of readdirSync(this.directory)) {
       if (!/^run-[a-f0-9]{64}\.json$/.test(file)) continue;
-      const stored = storedRunSchema.parse(read(join(this.directory, file)));
+      yield storedRunSchema.parse(read(join(this.directory, file)));
+    }
+  }
+
+  restore() {
+    const recovered: StoredRun[] = [];
+    for (const stored of this.currentRuns()) {
       if (isRunning(stored.status) && stored.status !== "awaiting-input") {
         // The daemon may have sent a prompt or accepted a turn while the plugin was offline.
         stored.status = "paused";
         stored.events.push({
           id: randomUUID(), time: new Date().toISOString(), stepId: stored.stepId,
           turnId: stored.turnId ?? undefined, messageId: stored.messageId ?? undefined,
-          text: "Interrupted by a plugin or daemon restart. Start a new run when ready.",
+          text: stored.pendingDecision ? "Interrupted by a plugin or daemon restart. Retry the saved decision when ready."
+            : "Interrupted by a plugin or daemon restart. Start a new run when ready.",
         });
         this.put(stored);
         recovered.push(stored);

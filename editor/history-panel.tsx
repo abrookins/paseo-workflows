@@ -210,6 +210,10 @@ function EventDetails({ event, log, stepTitle, selectEvent }: {
       {event.turnId && <><dt>Turn ID</dt><dd><code>{event.turnId}</code></dd></>}
       {event.checkpoint?.response && !event.outputs && <><dt>Your response</dt><dd>{event.checkpoint.response}</dd></>}
     </dl>
+    {event.checkpoint?.receipt && <details>
+      <summary>Checkpoint receipt</summary>
+      <Values values={event.checkpoint.receipt} />
+    </details>}
     {bindings && <><h3>Template values</h3><Values values={bindings} /></>}
     {output?.outputs && <><h3>Step outputs</h3><Values values={output.outputs} /></>}
     {sent && completed && (event === sent || event === completed) && <div>

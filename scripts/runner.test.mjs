@@ -72,6 +72,64 @@ test("judges a completed turn, retries with corrections, and stops on Pass", asy
   assert.equal(f.messages.length, 2);
 });
 
+test("retries a failed decision after restart without replaying the completed agent step", async (t) => {
+  const requests = [];
+  const f = fixture(t, { async decide(decision, input) {
+    requests.push({ decision, input });
+    if (requests.length === 1) throw new Error("The judge credential is unavailable.");
+    return { outcomeId: "pass" };
+  } });
+  const started = await f.start();
+  const failed = await f.complete("completed-work", "MEASURED_RESULT: publication already verified.");
+  assert.equal(failed.status, "error");
+  assert.equal(failed.pendingDecision.turnId, "completed-work");
+  assert.match(failed.events.at(-1).text, /credential is unavailable/);
+  f.runner.close();
+  const restored = new Store(f.directory);
+  restored.restore();
+  const runner = new Runner(restored, f.judge);
+  t.after(() => runner.close());
+  const target = { agentId, runId: started.id, stepId: failed.stepId, turnId: failed.pendingDecision.turnId };
+  f.activate("unrelated-turn");
+  await assert.rejects(runner.retryDecision(target, f.agent), /idle agent/);
+  f.activate(null);
+  const retries = await Promise.allSettled([runner.retryDecision(target, f.agent), runner.retryDecision(target, f.agent)]);
+  assert.deepEqual(retries.map(({ status }) => status).sort(), ["fulfilled", "rejected"]);
+  const done = runner.get(agentId);
+  assert.equal(done.id, started.id);
+  assert.equal(done.status, "completed");
+  assert.equal(done.pendingDecision, undefined);
+  assert.equal(f.messages.length, 1);
+  assert.deepEqual(requests, [requests[0], requests[0]]);
+});
+
+test("ignores a canceled judge reply while retrying the same decision", async (t) => {
+  const startedFirst = Promise.withResolvers();
+  const startedRetry = Promise.withResolvers();
+  const first = Promise.withResolvers();
+  const retry = Promise.withResolvers();
+  let calls = 0;
+  const f = fixture(t, { decide() {
+    if (++calls === 1) {
+      startedFirst.resolve();
+      return first.promise;
+    }
+    startedRetry.resolve();
+    return retry.promise;
+  } });
+  const run = await f.start();
+  const original = f.complete("decision-evidence", "MEASURED_RESULT");
+  await startedFirst.promise;
+  f.runner.agentUnavailable(agentId);
+  const resumed = f.runner.retryDecision({ agentId, runId: run.id, stepId: "decision", turnId: "decision-evidence" }, f.agent);
+  await startedRetry.promise;
+  first.resolve({ outcomeId: "fail" });
+  assert.equal((await original).status, "judging");
+  retry.resolve({ outcomeId: "pass" });
+  assert.equal((await resumed).status, "completed");
+  assert.equal(f.messages.length, 1);
+});
+
 const riskOutput = {
   type: "object",
   properties: {
@@ -508,7 +566,9 @@ test("archives checkpoint history with the captured inputs and outputs", async (
   const runner = new Runner(restored, f.judge);
   t.after(() => runner.close());
   const answer = { agentId, runId: started.id, checkpointId: parked.checkpoint.id, choice: "approved", response: "Proceed" };
-  const attempts = await Promise.allSettled([runner.answerCheckpoint(answer, f.agent), runner.answerCheckpoint(answer, f.agent)]);
+  const attempts = await Promise.allSettled([
+    runner.answerCheckpoint(answer, f.agent, "paseo-client"), runner.answerCheckpoint(answer, f.agent, "paseo-client"),
+  ]);
   assert.equal(attempts.filter(({ status }) => status === "fulfilled").length, 1);
   assert.equal(f.messages.length, 2);
   assert.equal(f.messages[1].text, "Continue the experiment · Publish\n\nPublish abc123. User note Proceed.");
@@ -543,19 +603,24 @@ test("validates a typed checkpoint reply before advancing and records its values
       properties: { when: { type: "string", format: "date-time" }, notify: { type: "boolean", default: false } },
     },
   });
-  f.workflow.steps.find(({ id }) => id === "agent").input = "Schedule for {{step.consent.when}}. Notify: {{step.consent.notify}}.";
+  f.workflow.steps.find(({ id }) => id === "agent").input = "Schedule for {{step.consent.when}}. Notify: {{step.consent.notify}}. {{approval.consent}}";
   const run = await f.start({ stepId: "consent" });
   assert.equal(run.status, "awaiting-input");
   assert.deepEqual(run.checkpoint.inputSchema, f.workflow.steps.at(-1).inputSchema);
   const reply = { agentId, runId: run.id, checkpointId: run.checkpoint.id, choice: "approved", response: "" };
-  await assert.rejects(f.runner.answerCheckpoint({ ...reply, inputs: { when: "2026-12-14T18:00" } }, f.agent), /date-time/);
+  await assert.rejects(f.runner.answerCheckpoint({ ...reply, inputs: { when: "2026-12-14T18:00" } }, f.agent, "paseo-client"), /date-time/);
   assert.equal(f.runner.get(agentId).checkpoint.id, run.checkpoint.id);
   assert.equal(f.messages.length, 0);
   const when = "2026-12-14T18:00:00Z";
-  const resumed = await f.runner.answerCheckpoint({ ...reply, inputs: { when } }, f.agent);
+  const resumed = await f.runner.answerCheckpoint({ ...reply, inputs: { when } }, f.agent, "paseo-client");
   assert.equal(resumed.status, "waiting");
   assert.match(f.messages[0].text, /Schedule for 2026-12-14T18:00:00Z\. Notify: false\./);
   assert.deepEqual(resumed.events.find(({ checkpoint }) => checkpoint).outputs, { when, notify: false, choice: "approved", response: "" });
+  const receipt = { source: "paseo-client", runId: run.id, stepId: "consent", checkpointId: run.checkpoint.id,
+    choice: "approved", scope: "When?", response: "" };
+  assert.deepEqual(resumed.approvalReceipts.consent, receipt);
+  assert.deepEqual(resumed.events.find(({ checkpoint }) => checkpoint).checkpoint.receipt, receipt);
+  assert(f.messages[0].text.endsWith(JSON.stringify(receipt)));
 });
 
 test("checks the key from the chosen env file and distinguishes file and authentication errors", async (t) => {

@@ -49,7 +49,7 @@ export async function simulate(workflow: Workflow, options: z.output<typeof simu
       if (run.status === "awaiting-input") {
         const answer = options.checkpoints[checkpointIndex++];
         if (!answer || !run.checkpoint) break;
-        run = await runner.answerCheckpoint({ ...answer, agentId, runId: run.id, checkpointId: run.checkpoint.id }, agent);
+        run = await runner.answerCheckpoint({ ...answer, agentId, runId: run.id, checkpointId: run.checkpoint.id }, agent, "simulation");
         continue;
       }
       const step = workflow.steps.find(({ id }) => id === run.stepId);

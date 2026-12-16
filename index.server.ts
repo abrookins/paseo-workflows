@@ -2,11 +2,11 @@ import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listPendingRuns, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
 import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring";
-import { runOptionsSchema, runSummarySchema, type RunOptions } from "./shared/run";
+import { canRetryDecision, pendingRunAction, pendingRunsInput, runOptionsSchema, runSummarySchema, type RunOptions } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
-import { draftWorkflowSchema, exampleWorkflow, workflowLayoutSchema } from "./shared/workflow";
+import { draftWorkflowSchema, exampleWorkflow, routes, workflowLayoutSchema, type Workflow } from "./shared/workflow";
 import { apiKey, openai, verifyOpenAIFile } from "./server/openai";
 import { scrub } from "./server/evidence";
 import { validateWorkflowSchemas } from "./server/inputs";
@@ -15,6 +15,21 @@ import { simulate, simulationSchema } from "./server/simulate";
 import { Store } from "./server/store";
 
 type Paseo = PluginHandlerContext["paseo"];
+
+function reachesDecision(workflow: Workflow, target: string | null) {
+  const steps = new Map(workflow.steps.map((step) => [step.id, step]));
+  const pending = [target];
+  const visited = new Set<string>();
+  while (pending.length) {
+    const id = pending.pop();
+    if (!id || visited.has(id)) continue;
+    visited.add(id);
+    const step = steps.get(id);
+    if (step?.kind === "decision") return true;
+    if (step && step.kind !== "checkpoint") pending.push(...routes(step).map((route) => route.target));
+  }
+  return false;
+}
 
 function agentPort(paseo: Paseo, agentId: string): AgentPort {
   const agent = paseo.agents.ref(agentId);
@@ -61,14 +76,10 @@ function agentPort(paseo: Paseo, agentId: string): AgentPort {
 export default function contribute(server: PluginServerContext) {
   const legacy = server.registerSettings(workflowSettings);
   const credentials = server.registerSettings(credentialSettings);
-  let envFile = "";
-  const unsubscribe = credentials.subscribe((state) => {
-    envFile = state.status === "ready" ? state.values.envFile : "";
-  });
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const store = new Store(process.env.WORKFLOWS_STATE_DIR || join(home, "workflows"));
   store.restore();
-  const judge = openai(() => apiKey(envFile));
+  const judge = openai(loadCredentials);
   const runner = new Runner(store, judge);
   let seeded: Promise<unknown> | undefined;
 
@@ -86,14 +97,27 @@ export default function contribute(server: PluginServerContext) {
 
   async function loadCredentials() {
     const credentialState = await credentials.read();
-    envFile = credentialState.status === "ready" ? credentialState.values.envFile : "";
-    apiKey(envFile);
+    return apiKey(credentialState.status === "ready" ? credentialState.values.envFile : undefined);
   }
 
   function summarize(run: NonNullable<ReturnType<Runner["get"]>>) {
     return runSummarySchema.parse({
-      ...run, events: run.events.map(({ judgment, prompt, bindings, outputs, answer, ...event }) => event),
+      ...run, decisionRetry: canRetryDecision(run) ? run.pendingDecision : undefined,
+      events: run.events.map(({ judgment, prompt, bindings, outputs, answer, checkpoint, ...event }) => ({
+        ...event, checkpoint: checkpoint && { choice: checkpoint.choice, response: checkpoint.response },
+      })),
     });
+  }
+
+  function listPending({ agentId }: z.output<typeof pendingRunsInput>) {
+    const runs = Array.from(store.currentRuns()).flatMap((run) => {
+      const action = pendingRunAction(run);
+      return action && (!agentId || run.agentId === agentId)
+        ? [{ ...action, workflowId: run.workflowId, title: run.title, agentTitle: run.agentTitle,
+          stepId: run.stepId, updatedAt: run.events.at(-1)?.time ?? "" }] : [];
+    });
+    runs.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    return { runs: runs.slice(0, 25), total: runs.length };
   }
 
   async function start(options: RunOptions, paseo: Paseo) {
@@ -129,12 +153,12 @@ export default function contribute(server: PluginServerContext) {
     const run = runner.get(agentId);
     return run ? summarize(run) : null;
   });
+  server.handle(listPendingRuns, listPending);
   server.handle(listRunHistory, ({ workflowId, cursor }) => store.history(workflowId, cursor));
   server.handle(getRunLog, ({ workflowId, agentId, runId }) => store.historyLog(workflowId, agentId, runId));
   server.handle(reviewDecision, async ({ workflowId, agentId, runId, eventId, prompt }) => {
     const event = store.historyLog(workflowId, agentId, runId)?.events.find(({ id }) => id === eventId);
     if (!event?.outcome || !event.judgment) throw new Error("This decision has no saved evidence.");
-    await loadCredentials();
     const { decision, evidence } = event.judgment;
     const signal = new AbortController().signal;
     if (prompt === undefined) {
@@ -144,8 +168,17 @@ export default function contribute(server: PluginServerContext) {
     return { text: decision.outcomes.find(({ id }) => id === result.outcomeId)!.label, confidence: result.confidence };
   });
   server.handle(startWorkflow, (options, { paseo }) => start(options, paseo));
-  server.handle(answerCheckpoint, async (input, { paseo }) =>
-    summarize(await runner.answerCheckpoint(input, agentPort(paseo, input.agentId))));
+  server.handle(answerCheckpoint, async (input, { paseo }) => {
+    const run = runner.get(input.agentId);
+    if (run?.id !== input.runId || run.status !== "awaiting-input" || run.checkpoint?.id !== input.checkpointId) {
+      throw new Error("This checkpoint is no longer waiting for an answer.");
+    }
+    const step = run.workflow.steps.find(({ id }) => id === run.stepId);
+    if (step?.kind === "checkpoint" && reachesDecision(run.workflow, step[input.choice])) await loadCredentials();
+    return summarize(await runner.answerCheckpoint(input, agentPort(paseo, input.agentId), "paseo-client"));
+  });
+  server.handle(retryWorkflowDecision, async (input, { paseo }) =>
+    summarize(await runner.retryDecision(input, agentPort(paseo, input.agentId))));
   server.handle(stopRun, async ({ agentId, id }, { paseo }) => {
     const run = runner.stop(agentId, id);
     if (run.status === "stopped" && run.messageId) {
@@ -264,11 +297,19 @@ export default function contribute(server: PluginServerContext) {
       return run ? { structuredContent: summarize(run) } : { text: "This agent has no workflow run." };
     },
   });
+  const pendingRuns = defineAgentTool({
+    name: "workflows_pending",
+    description: "List saved workflow runs on this Paseo host that are waiting for a human checkpoint answer or can retry a failed decision. Pass an agentId to look up that agent's pending run.",
+    input: pendingRunsInput,
+    execute(input) {
+      return { structuredContent: { ...listPending(input), userAction: "Open Run workflow → Pending workflow actions in any chat on this host." } };
+    },
+  });
 
   const remove = [
     server.addHook("agent.open.before", async ({ request }) =>
       request.purpose === "interactive" && !request.background
-        ? { ...request, tools: [...request.tools, list, get, create, update, versions, restore, preview, observe, status] } : undefined),
+        ? { ...request, tools: [...request.tools, list, get, create, update, versions, restore, preview, observe, status, pendingRuns] } : undefined),
     server.addHook("agent.turn.before", async ({ agent, turnId }) => runner.turnStarted(agent.id, turnId)),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
       const port = agentPort(paseo, agent.id);
@@ -288,7 +329,6 @@ export default function contribute(server: PluginServerContext) {
   ];
   return () => {
     runner.close();
-    unsubscribe();
     remove.forEach((callback) => callback());
   };
 }

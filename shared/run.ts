@@ -13,15 +13,41 @@ export const runOptionsSchema = z.object({
 
 export const runStatusSchema = z.enum(["waiting", "judging", "awaiting-input", "completed", "exhausted", "paused", "stopped", "error"]);
 export const checkpointChoice = z.enum(["approved", "declined"]);
-export const checkpointReplySchema = z.object({
+export const runTargetSchema = z.object({
   agentId: z.string().min(1).max(128),
   runId: z.string().min(1).max(128),
+});
+export const checkpointReplySchema = runTargetSchema.extend({
   checkpointId: z.string().uuid(),
   choice: checkpointChoice,
   response: z.string().trim().max(4000).default(""),
   inputs: inputValues.optional(),
 });
 const decisionSnapshot = z.object({ ...decisionFields, prompt: z.string().max(50000) });
+const judgmentSchema = z.object({ decision: decisionSnapshot, evidence: z.string() });
+const pendingDecisionSchema = judgmentSchema.extend({ stepId: z.string(), turnId: z.string() });
+const decisionTarget = pendingDecisionSchema.pick({ stepId: true, turnId: true });
+export const retryDecisionSchema = runTargetSchema.extend(decisionTarget.shape);
+const approvalReceiptSchema = z.object({
+  source: z.enum(["paseo-client", "simulation"]),
+  runId: z.string(),
+  stepId: z.string(),
+  checkpointId: z.string().uuid(),
+  choice: checkpointChoice,
+  scope: z.string(),
+  response: z.string(),
+});
+export type ApprovalReceipt = z.output<typeof approvalReceiptSchema>;
+export const runActionSchema = z.discriminatedUnion("action", [
+  runTargetSchema.extend({ action: z.literal("checkpoint"), checkpointId: z.string().uuid() }),
+  retryDecisionSchema.extend({ action: z.literal("retry-decision") }),
+]);
+export const pendingRunsInput = runTargetSchema.pick({ agentId: true }).partial();
+export const pendingRunsSchema = z.object({
+  runs: z.array(runActionSchema.and(z.object({ workflowId: z.string(), title: z.string(),
+    agentTitle: z.string().optional(), stepId: z.string(), updatedAt: z.string() }))),
+  total: z.number().int().nonnegative(),
+});
 const delegateSchema = z.object({
   agentId: z.string(),
   messageId: z.string(),
@@ -46,8 +72,8 @@ export const runEventSchema = z.object({
   bindings: z.record(z.string(), z.string()).optional(),
   outputs: inputValues.optional(),
   answer: z.string().optional(),
-  judgment: z.object({ decision: decisionSnapshot, evidence: z.string() }).optional(),
-  checkpoint: z.object({ choice: checkpointChoice, response: z.string() }).optional(),
+  judgment: judgmentSchema.optional(),
+  checkpoint: z.object({ choice: checkpointChoice, response: z.string(), receipt: approvalReceiptSchema.optional() }).optional(),
 });
 export const runSummarySchema = z.object({
   id: z.string(),
@@ -59,6 +85,7 @@ export const runSummarySchema = z.object({
   retries: z.record(z.string(), z.number().int().nonnegative()),
   events: z.array(runEventSchema),
   checkpoint: z.object({ id: z.string().uuid(), message: z.string(), inputSchema: inputSchema.optional() }).nullable().optional(),
+  decisionRetry: decisionTarget.optional(),
   delegates: z.record(z.string(), delegateSchema.omit({ messageId: true, outputs: true, validationError: true })).default({}),
 });
 
@@ -74,6 +101,8 @@ export const storedRunSchema = runSummarySchema.extend({
   lastJudgedTurn: z.string().nullable(),
   inputs: inputValues.default({}),
   results: z.record(z.string(), inputValues).default({}),
+  approvalReceipts: z.record(z.string(), approvalReceiptSchema).default({}),
+  pendingDecision: pendingDecisionSchema.optional(),
   delegates: z.record(z.string(), delegateSchema).default({}),
 });
 
@@ -97,3 +126,12 @@ export type RunSummary = z.output<typeof runSummarySchema>;
 export type StoredRun = z.output<typeof storedRunSchema>;
 export type RunEvent = z.output<typeof runEventSchema>;
 export const isRunning = (status: RunSummary["status"]) => status === "waiting" || status === "judging" || status === "awaiting-input";
+export const canRetryDecision = (run: StoredRun) => (run.status === "error" || run.status === "paused")
+  && run.pendingDecision?.stepId === run.stepId;
+export function pendingRunAction(run: StoredRun): z.output<typeof runActionSchema> | undefined {
+  const target = { agentId: run.agentId, runId: run.id };
+  if (run.status === "awaiting-input" && run.checkpoint) return { ...target, action: "checkpoint", checkpointId: run.checkpoint.id };
+  if (canRetryDecision(run) && run.pendingDecision) {
+    return { ...target, action: "retry-decision", stepId: run.stepId, turnId: run.pendingDecision.turnId };
+  }
+}

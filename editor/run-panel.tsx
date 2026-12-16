@@ -137,6 +137,11 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
           setError("");
           send({ type: "run.checkpoint", agentId, runId: active.id, checkpointId: active.checkpoint?.id, choice, response, inputs });
         }} />}
+      {active.decisionRetry && <button type="button" className="button" disabled={working} onClick={() => {
+        setWorking(true);
+        setError("");
+        send({ type: "run.retry-decision", agentId, runId: active.id, ...active.decisionRetry });
+      }}>Retry decision</button>}
       <ol className="run-history" aria-live="polite">
         {active.events.map((entry, index) => <li key={index}>{entry.text}</li>)}
       </ol>

@@ -139,12 +139,16 @@ function compactLayout(workflow: Workflow, loops: Set<string>, rank: (id: string
   }) };
 }
 
-const variable = /\{\{\s*(input\.[\w-]+|step\.[\w-]+\.[\w-]+)\s*\}\}/g;
+const variable = /\{\{\s*((?:input|approval)\.[\w-]+|step\.[\w-]+\.[\w-]+)\s*\}\}/g;
 
 export function renderText(text: string, inputs: InputValues, results: Record<string, InputValues>,
-  format?: (name: string, value: InputValue) => string) {
+  format?: (name: string, value: InputValue) => string, approvals: InputValues = {}) {
   const rendered = text.replace(variable, (_, name: string) => {
     const [kind, id, field] = name.split(".");
+    if (kind === "approval") {
+      const receipt = Object.hasOwn(approvals, id) ? approvals[id] : null;
+      return format ? format(name, receipt) : inputText(receipt);
+    }
     const values = kind === "input" ? inputs : Object.hasOwn(results, id) ? results[id] : {};
     const key = kind === "input" ? id : field;
     if (!Object.hasOwn(values, key)) throw new Error(`No value is available for ${name}.`);
@@ -212,7 +216,9 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
       const producer = steps.get(source);
       const producesField = (producer?.kind === "agent" || producer?.kind === "delegate") &&
         (producer.outputSchema ? Object.hasOwn(producer.outputSchema.properties ?? {}, field) : producer.outputs?.includes(field));
-      if (kind === "input" ? !inputs.has(source)
+      if (kind === "approval") {
+        if (producer?.kind !== "checkpoint") error(`"${step.title}" refers to a missing checkpoint ${source}.`);
+      } else if (kind === "input" ? !inputs.has(source)
         : !producesField && !(producer?.kind === "checkpoint" && (["choice", "response"].includes(field)
           || Object.hasOwn(producer.inputSchema?.properties ?? {}, field)))) {
         error(`"${step.title}" refers to undeclared value ${name}.`);

@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { z } from "zod";
-import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
 import { runOptionsSchema } from "../shared/run";
 import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
 import { editorHtml } from "./editor.generated";
@@ -24,6 +24,7 @@ const incoming = z.discriminatedUnion("type", [
   z.object({ type: z.literal("run.stop"), agentId: z.string().max(128), id: z.string().max(128) }),
   z.object({ type: z.literal("run.openDelegate"), agentId: z.string().uuid() }),
   answerCheckpoint.input.extend({ type: z.literal("run.checkpoint") }),
+  retryWorkflowDecision.input.extend({ type: z.literal("run.retry-decision") }),
   listRunHistory.input.omit({ workflowId: true }).extend({ type: z.literal("history.list") }),
   getRunLog.input.omit({ workflowId: true }).extend({ type: z.literal("history.log") }),
   reviewDecision.input.omit({ workflowId: true }).extend({ type: z.literal("history.review"), requestId: z.string().uuid() }),
@@ -68,6 +69,7 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
   const lookup = useRpc(getRun);
   const stop = useRpc(stopRun);
   const answer = useRpc(answerCheckpoint);
+  const retry = useRpc(retryWorkflowDecision);
   const listHistory = useRpc(listRunHistory);
   const readLog = useRpc(getRunLog);
   const review = useRpc(reviewDecision);
@@ -208,6 +210,7 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
           }
           const result = data.type === "run.get" ? await lookup({ agentId: data.agentId })
             : data.type === "run.checkpoint" ? await answer(answerCheckpoint.input.parse(data))
+              : data.type === "run.retry-decision" ? await retry(retryWorkflowDecision.input.parse(data))
               : await stop({ agentId: data.agentId, id: data.id });
           frame.current?.postMessage({ type: "run.result", agentId: data.agentId, run: result, action: data.type !== "run.get" });
         } catch (failure) {

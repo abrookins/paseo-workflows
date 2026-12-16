@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { checkpointReplySchema, historyLogSchema, historyPageSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
+import { checkpointReplySchema, historyLogSchema, historyPageSchema, pendingRunsInput, pendingRunsSchema, retryDecisionSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
 import { workflowSchema } from "./workflow.ts";
 import { versionNumber, workflowRevision, workflowVersionSchema, workflowVersionsSchema } from "./versions.ts";
 
@@ -41,6 +41,9 @@ export const startWorkflow = defineRpc({
 export const getRun = defineRpc({
   name: "runs.get", input: agentInput, output: runSummarySchema.nullable(),
 });
+export const listPendingRuns = defineRpc({
+  name: "runs.pending", input: pendingRunsInput, output: pendingRunsSchema,
+});
 export const stopRun = defineRpc({
   name: "runs.stop",
   input: agentInput.extend({ id: z.string().min(1).max(128) }),
@@ -48,6 +51,9 @@ export const stopRun = defineRpc({
 });
 export const answerCheckpoint = defineRpc({
   name: "runs.checkpoint", input: checkpointReplySchema, output: runSummarySchema,
+});
+export const retryWorkflowDecision = defineRpc({
+  name: "runs.retry-decision", input: retryDecisionSchema, output: runSummarySchema,
 });
 export const listRunHistory = defineRpc({
   name: "history.list",
