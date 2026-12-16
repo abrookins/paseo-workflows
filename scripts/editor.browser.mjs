@@ -188,6 +188,43 @@ test("edits input and output schemas and sends typed values from the start form"
   assert.deepEqual(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "agent").outputSchema), outputSchema);
 });
 
+test("labels live run events with their step titles", { timeout: 15000 }, async (t) => {
+  const workflow = createWorkflow("live-log", "Live log");
+  const time = "2026-12-14T12:00:00Z";
+  const run = { id: "run", workflowId: workflow.id, title: workflow.title, agentId: "agent-a", stepId: "start",
+    status: "completed", retries: {}, delegates: {}, events: [
+      { time, text: "Started workflow." },
+      { time, stepId: "agent", text: "Entered step." },
+      { time, stepId: "decision", text: "Entered step." },
+      { time, stepId: "removed", text: "Entered step." },
+    ] };
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:900px"></iframe>
+    <script>
+      window.addEventListener("message", ({ data, source }) => {
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} });
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "agent-a", label: "Agent A" }] });
+        if (data.type === "run.get") reply({ type: "run.result", agentId: data.agentId, run: ${JSON.stringify(run)} });
+      });
+    </script>
+  ` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  await frame.getByRole("button", { name: "Run", exact: true }).click();
+  const log = frame.locator("ol.run-history > li");
+  await log.first().waitFor();
+  assert.deepEqual(await log.allInnerTexts(), [
+    "Workflow · Started workflow.", "Work the task · Entered step.", "Check progress · Entered step.", "removed · Entered step.",
+  ]);
+});
+
 test("keeps unsaved edits marked during a save and asks before deleting", { timeout: 15000 }, async (t) => {
   const workflow = createWorkflow("delete-example", "Example workflow");
   const browser = await chromium.launch({ channel: "chrome" });
