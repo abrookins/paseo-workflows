@@ -135,3 +135,14 @@ export function pendingRunAction(run: StoredRun): z.output<typeof runActionSchem
     return { ...target, action: "retry-decision", stepId: run.stepId, turnId: run.pendingDecision.turnId };
   }
 }
+
+/** An open agent offered in the run panel. `location` names the folder it works in, and its branch when known. */
+export type RunAgent = { id: string; label: string; running: boolean; location?: string };
+const shorten = (text: string, max: number) => text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+export function agentLocation(cwd: string, branch?: string | null) {
+  const folder = cwd.split(/[\\/]/).filter(Boolean).pop();
+  if (!folder) return undefined;
+  return branch ? `${shorten(folder, 24)} (${shorten(branch, 24)})` : shorten(folder, 24);
+}
+export const agentOptionLabel = ({ label, location, running }: RunAgent) =>
+  [shorten(label, 24), location, running ? "running" : ""].filter(Boolean).join(" · ");

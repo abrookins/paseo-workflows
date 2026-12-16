@@ -232,7 +232,7 @@ test("edits workflow and checkpoint schemas and submits their typed inputs", { t
           window.saved = data.workflow;
           reply({ type: "workflow.saved", ok: true });
         }
-        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "agent-a", label: "Agent A" }] });
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "agent-a", label: "Agent A", location: "pr-review-sandbox (feat/refunds)" }] });
         if (data.type === "run.start") {
           window.started = data.options;
           reply({ type: "run.result", agentId: "agent-a", action: true, run: {
@@ -272,6 +272,10 @@ test("edits workflow and checkpoint schemas and submits their typed inputs", { t
   await frame.getByRole("button", { name: "Save workflow" }).click();
   await page.waitForFunction(() => window.saved.steps.find(({ id }) => id === "consent").inputSchema);
   await frame.getByRole("button", { name: "Run", exact: true }).click();
+  const agent = frame.getByRole("combobox", { name: "Agent" });
+  await agent.locator("option", { hasText: "Agent A" }).waitFor({ state: "attached" });
+  assert.equal(await agent.locator("option:checked").textContent(),
+    "Agent A · pr-review-sandbox (feat/refunds)");
   const start = frame.getByRole("button", { name: "Start workflow" });
   assert.equal(await start.isDisabled(), true);
   await frame.getByRole("spinbutton", { name: "Pull request" }).fill("2923");
