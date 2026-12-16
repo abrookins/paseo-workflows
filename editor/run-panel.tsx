@@ -7,8 +7,8 @@ import { inputFields, readInputFields } from "../shared/inputs";
 const send = (message: object) => window.parent.postMessage(message, "*");
 type Agent = { id: string; label: string; running: boolean };
 
-export function RunPanel({ workflow, saved, preferredAgent, close }: {
-  workflow: Workflow; saved: boolean; preferredAgent?: string; close: () => void;
+export function RunPanel({ workflow, saved, preferredAgent, close, openSettings }: {
+  workflow: Workflow; saved: boolean; preferredAgent?: string; close: () => void; openSettings: () => void;
 }) {
   const [agents, setAgents] = useState<Agent[] | null>(null);
   const [agentId, setAgentId] = useState(preferredAgent ?? "");
@@ -87,6 +87,11 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
       <label className="field">Objective <textarea rows={3} maxLength={12000} value={objective}
         placeholder="Optional context for the judge"
         onChange={(event) => setObjective(event.target.value)} /></label>
+      <p className="help">Only the judge sees this. Pass values to the agent with run inputs.</p>
+      {fields.length === 0 && <div className="section-head">
+        <p className="help">This workflow has no run inputs.</p>
+        <button type="button" className="button small" onClick={openSettings}>Open settings</button>
+      </div>}
       {fields.length > 0 && <fieldset className="run-inputs">
         <legend>Workflow inputs</legend>
         {fields.map(({ name, label, required, kind, description }) => {

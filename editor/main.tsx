@@ -366,7 +366,8 @@ function App() {
         {mode === "preview"
           ? <Preview workflow={workflow} close={() => setMode("step")} />
           : mode === "run" ? <RunPanel workflow={workflow}
-            saved={savedTitle !== null && !unsaved && !saving} preferredAgent={preferredAgent} close={() => setMode("step")} />
+            saved={savedTitle !== null && !unsaved && !saving} preferredAgent={preferredAgent} close={() => setMode("step")}
+            openSettings={() => setMode("settings")} />
           : <Inspector workflow={workflow} step={mode === "step" ? workflow.steps.find(({ id }) => id === selected) : undefined}
             update={(step, group) => changeStep(step.id, () => step, group)}
             connect={connect}

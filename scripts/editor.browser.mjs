@@ -167,6 +167,7 @@ test("edits input and output schemas and sends typed values from the start form"
   await frame.getByRole("button", { name: "Run", exact: true }).click();
   const start = frame.getByRole("button", { name: "Start workflow" });
   assert.equal(await start.isDisabled(), true);
+  assert.equal(await frame.getByRole("button", { name: "Open settings", exact: true }).count(), 0);
   await frame.getByRole("spinbutton", { name: "Pull request" }).fill("2923");
   await frame.getByRole("combobox", { name: "Publish" }).selectOption("false");
   await frame.getByRole("textbox", { name: "Paths" }).fill('["src","tests"]');
@@ -186,6 +187,34 @@ test("edits input and output schemas and sends typed values from the start form"
   await frame.getByRole("button", { name: "Save workflow" }).click();
   await page.waitForFunction(() => window.saved.steps.some(({ outputSchema }) => outputSchema));
   assert.deepEqual(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "agent").outputSchema), outputSchema);
+});
+
+test("points the run panel to run inputs when the workflow has none", { timeout: 15000 }, async (t) => {
+  const workflow = createWorkflow("no-inputs", "No inputs");
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:900px"></iframe>
+    <script>
+      window.addEventListener("message", ({ data, source }) => {
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} });
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "agent-a", label: "Agent A" }] });
+      });
+    </script>
+  ` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  await frame.getByRole("button", { name: "Run", exact: true }).click();
+  await frame.getByText("Only the judge sees this.").waitFor();
+  await frame.getByText("This workflow has no run inputs.", { exact: true }).waitFor();
+  await frame.getByRole("button", { name: "Open settings", exact: true }).click();
+  await frame.getByRole("heading", { name: "Run inputs", exact: true }).waitFor();
+  assert.equal(await frame.getByRole("heading", { name: "Run workflow", exact: true }).count(), 0);
 });
 
 test("keeps unsaved edits marked during a save and asks before deleting", { timeout: 15000 }, async (t) => {
