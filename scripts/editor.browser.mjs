@@ -4,6 +4,84 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 import { createWorkflow, stepTypes } from "../shared/workflow.ts";
 
+test("shows parallel subagents and their run and history status without editing the workflow", { timeout: 20000 }, async (t) => {
+  const workflow = createWorkflow("parallel-test", "Parallel sweep");
+  const ids = ["prod", "dev", "ci"];
+  workflow.steps = [
+    { kind: "start", id: "start", title: "Start", next: "prod" },
+    ...ids.map((id, i) => ({ kind: "delegate", id, title: `${id} task`, input: "Read the source.", next: ids[i + 1] ?? "wait" })),
+    { kind: "await", id: "wait", title: "Wait for all checks", delegates: ids, next: "end" },
+    { kind: "end", id: "end", title: "End" },
+  ].map((step, i) => ({ ...step, position: { x: i * 285, y: 0 } }));
+  const time = "2026-12-15T14:00:00Z";
+  const run = { id: "parallel-run", workflowId: workflow.id, title: workflow.title, agentId: "reviewer", stepId: "wait",
+    status: "waiting", retries: {}, events: [], delegates: {
+      prod: { agentId: "agent-prod", attempt: 2, status: "running" },
+      dev: { agentId: "agent-dev", attempt: 1, status: "completed" },
+    } };
+  const log = { ...run, startedAt: time, updatedAt: time, workflow, steps: workflow.steps.map(({ id, title }) => ({ id, title })),
+    events: [
+      { stepId: "start", time, text: "Started workflow." },
+      { stepId: "dev", time, text: "Launched dev.", delegateAgentId: "agent-dev", delegateAttempt: 1, prompt: "Read dev." },
+      { stepId: "dev", time, text: "Completed dev.", delegateAgentId: "agent-dev", delegateAttempt: 1, outputs: {} },
+    ],
+  };
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 920 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:870px;border:0"></iframe>
+    <script>
+      window.addEventListener("message", ({ data, source }) => {
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} });
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "reviewer", label: "Review run", running: false }] });
+        if (data.type === "run.get") reply({ type: "run.result", agentId: data.agentId, run: ${JSON.stringify(run)} });
+        if (data.type === "history.list") reply({ type: "history.page", result: { runs: [${JSON.stringify(log)}], nextCursor: null } });
+        if (data.type === "history.log") reply({ type: "history.detail", runId: data.runId, result: ${JSON.stringify(log)} });
+      });
+    </script>
+  ` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  const group = frame.getByRole("button", { name: /^Subagents 3/ });
+  await group.waitFor();
+  assert.equal(await group.getAttribute("aria-expanded"), "false");
+  await group.click();
+  const subagents = frame.getByRole("list", { name: "Subagents", exact: true });
+  assert.equal(await subagents.getByRole("listitem").count(), 3);
+  assert.equal(await frame.locator(".subagent-list.joined").count(), 1);
+  await subagents.getByRole("button", { name: "dev task" }).click();
+  await frame.getByLabel("Step inspector").getByRole("heading", { name: "dev task" }).waitFor();
+  const launchSteps = frame.getByRole("button", { name: "Show launch steps" });
+  await launchSteps.click();
+  await frame.getByTestId("rf__node-dev").waitFor();
+  assert.equal(await group.count(), 0);
+  await launchSteps.click();
+  await group.waitFor();
+  await group.click();
+  await frame.getByRole("button", { name: "Run", exact: true }).click();
+  await subagents.getByRole("button", { name: "prod task Retrying" }).waitFor();
+  await subagents.getByRole("button", { name: "dev task Done" }).waitFor();
+  await group.getByText("1 done · 1 retrying · 1 pending").waitFor();
+  assert.equal(await frame.getByText("Unsaved", { exact: true }).count(), 0);
+
+  await page.setViewportSize({ width: 440, height: 920 });
+  await frame.getByRole("button", { name: "History", exact: true }).click();
+  const history = frame.getByRole("region", { name: "Recorded workflow graph" });
+  await history.getByRole("button", { name: /^Subagents 3/ }).click();
+  await history.getByText("1 done · 2 pending").waitFor();
+  await frame.getByRole("button", { name: "Previous event" }).click();
+  await history.getByText("1 running · 2 pending").waitFor();
+  assert.deepEqual(errors, []);
+});
+
 test("round-trips workflow JSON into a new draft", { timeout: 15000 }, async (t) => {
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());

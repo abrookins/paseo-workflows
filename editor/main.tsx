@@ -9,6 +9,7 @@ import { HistoryPanel } from "./history-panel";
 import { Inspector } from "./inspector";
 import { Preview } from "./preview";
 import { RunPanel } from "./run-panel";
+import type { RunSummary } from "../shared/run";
 import { VersionsPanel } from "./versions-panel";
 import { createEditHistory, editHistory, sameDraft, schemaDraftText, type EditorDraft } from "./edit-history";
 
@@ -35,6 +36,7 @@ function App() {
   const deleteDialog = useRef<HTMLDialogElement>(null);
   const workflowJson = useRef<HTMLTextAreaElement>(null);
   const [preferredAgent, setPreferredAgent] = useState<string>();
+  const [run, setRun] = useState<RunSummary | null>(null);
   const [arrangement, setArrangement] = useState(0);
 
   useEffect(() => {
@@ -358,7 +360,7 @@ function App() {
           </div>
         </div>
         {ready && <Graph key={`${workflow.id}/${arrangement}`} workflow={workflow} selected={mode === "step" ? selected : null}
-          select={select} edit={change} connect={connect} />}
+          select={select} edit={change} connect={connect} subagentRun={mode === "run" && run?.workflowId === workflow.id ? run : undefined} />}
         {!ready && <div className="loading" role="status">Loading workflow…</div>}
         <footer className="canvas-status">{workflow.steps.length} steps <span /> Default: {workflow.defaultRetries} retries</footer>
       </section>
@@ -366,7 +368,7 @@ function App() {
         {mode === "preview"
           ? <Preview workflow={workflow} close={() => setMode("step")} />
           : mode === "run" ? <RunPanel workflow={workflow}
-            saved={savedTitle !== null && !unsaved && !saving} preferredAgent={preferredAgent} close={() => setMode("step")} />
+            saved={savedTitle !== null && !unsaved && !saving} preferredAgent={preferredAgent} close={() => setMode("step")} onRun={setRun} />
           : <Inspector workflow={workflow} step={mode === "step" ? workflow.steps.find(({ id }) => id === selected) : undefined}
             update={(step, group) => changeStep(step.id, () => step, group)}
             connect={connect}

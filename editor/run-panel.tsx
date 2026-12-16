@@ -7,8 +7,9 @@ import { inputFields, readInputFields } from "../shared/inputs";
 const send = (message: object) => window.parent.postMessage(message, "*");
 type Agent = { id: string; label: string; running: boolean };
 
-export function RunPanel({ workflow, saved, preferredAgent, close }: {
+export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
   workflow: Workflow; saved: boolean; preferredAgent?: string; close: () => void;
+  onRun: (run: RunSummary | null) => void;
 }) {
   const [agents, setAgents] = useState<Agent[] | null>(null);
   const [agentId, setAgentId] = useState(preferredAgent ?? "");
@@ -53,6 +54,8 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
   }, [agentId, working]);
 
   const active = result?.agentId === agentId ? result : null;
+  useEffect(() => onRun(active?.workflowId === workflow.id ? active : null), [active, onRun, workflow.id]);
+  useEffect(() => () => onRun(null), [onRun]);
   const running = Boolean(active && isRunning(active.status));
   const chosen = agents?.find(({ id }) => id === agentId);
   const waitsForTurn = waitsForTurnOnEntry(workflow, workflow.steps.find(({ id }) => id === stepId));

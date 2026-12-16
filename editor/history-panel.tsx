@@ -5,6 +5,7 @@ import { inputText } from "../shared/inputs";
 import type { InputValues } from "../shared/workflow";
 import { routes } from "../shared/workflow";
 import { Graph } from "./graph";
+import { subagentHistory } from "./subagents";
 
 type Page = z.output<typeof historyPageSchema>;
 type Log = z.output<typeof historyLogSchema>;
@@ -138,7 +139,8 @@ function EventLog({ log }: { log: Log }) {
       <div className="history-position" aria-live="polite">{index + 1} of {last + 1} events</div>
     </div>}
     {log.workflow && <section className="history-canvas" aria-label="Recorded workflow graph">
-      <Graph workflow={log.workflow} selected={event?.stepId ?? null} selectedRoute={step && route ? `${step.id}/${route.id}` : undefined} />
+      <Graph workflow={log.workflow} selected={event?.stepId ?? null} selectedRoute={step && route ? `${step.id}/${route.id}` : undefined}
+        subagentRun={subagentHistory(log.events, index, log.status)} />
     </section>}
     <div className="history-inspect">
       <section className="history-event-picker" aria-label="Events">
