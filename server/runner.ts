@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { canRetryDecision, isRunning, type ApprovalReceipt, type checkpointReplySchema, type retryDecisionSchema, type DelegatedTask, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
 import { preflight, renderText } from "../shared/authoring.ts";
 import { inputText } from "../shared/inputs.ts";
-import { defaultRetryMessage, retryLimit, waitsForTurnOnEntry, type Step, type Workflow } from "../shared/workflow.ts";
+import { defaultConcurrency, defaultRetryMessage, delegateKey, delegateStepId, loopBody, maxLoopItems, retryLimit, waitsForTurnOnEntry, type ForeachStep, type InputValue, type Step, type Workflow } from "../shared/workflow.ts";
 import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyValues, initialObjective, scrub, type Turn } from "./evidence.ts";
 import { validateCheckpointInputs, validateInputs, validateStepSchemas } from "./inputs.ts";
 import { readOutputs, withOutputs } from "./outputs.ts";
@@ -21,6 +21,8 @@ export interface AgentPort {
 type EventDetails = Omit<RunEvent, "id" | "time" | "text">;
 type PromptRecord = Pick<RunEvent, "bindings"> & { prompt: string };
 type RunStore = Pick<Store, "get" | "put" | "archive">;
+// A run that keeps restarting loops without waiting for an agent would otherwise never reach the transition limit.
+const maxLoopIterations = 500;
 
 export class Runner {
   private readonly shutdown = new AbortController();
@@ -66,6 +68,7 @@ export class Runner {
       stepId, status: "judging", retries: {}, events: [], workflow,
       objective: scrub(options.objective), includeToolOutput: options.includeToolOutput,
       turnId: null, messageId: null, nextStep: null, transitions: 0, lastJudgedTurn: null, inputs, results: {}, approvalReceipts: {}, delegates: {},
+      loops: {}, loopIterations: 0,
     };
     if (previous) this.store.archive(previous);
     this.save(run, "Started workflow.", { turnId: snapshot.turnId ?? undefined });
@@ -230,7 +233,8 @@ export class Runner {
     const initial = this.get(ownerId);
     const match = initial && Object.entries(initial.delegates).find(([, task]) => task.agentId === childId && task.status === "running");
     if (!initial || !match || this.shutdown.signal.aborted) return;
-    const [stepId, task] = match;
+    const [key, task] = match;
+    const stepId = delegateStepId(key);
     const step = initial.workflow.steps.find((candidate) => candidate.id === stepId);
     if (step?.kind !== "delegate") return;
 
@@ -240,7 +244,7 @@ export class Runner {
     const result = matched ? readOutputs(answer?.text, step) : undefined;
     const outputs = result && "values" in result ? result.values : undefined;
     const run = this.get(ownerId);
-    const current = run?.delegates[stepId];
+    const current = run?.delegates[key];
     if (!run || run.id !== initial.id || current?.agentId !== childId || current.status !== "running" || this.shutdown.signal.aborted) return;
     const status = outputs ? "completed" : "failed";
     const redact = historyRedactor([run.inputs, ...Object.values(run.results), outputs ?? {}]);
@@ -251,8 +255,8 @@ export class Runner {
       stepId, turnId: turnId ?? undefined, messageId: task.messageId, delegateAgentId: childId, delegateAttempt: task.attempt,
       outputs: outputs ? historyValues(outputs, redact) : undefined,
       answer: matched && answer ? redact(answer.text).slice(-12000) : undefined,
-    }, [stepId, { ...task, status, outputs, validationError }]);
-    if (run.status !== "waiting" || !this.awaitingDelegates(run)?.delegates.includes(stepId)) return;
+    }, [key, { ...task, status, outputs, validationError }]);
+    if (run.status !== "waiting" || !this.awaitingDelegates(run)?.includes(stepId)) return;
     run.status = "judging";
     this.save(run);
     const lastTurn = run.lastJudgedTurn ? await owner.latestTurn().catch(() => null) : null;
@@ -266,11 +270,12 @@ export class Runner {
 
   private awaitingDelegates(run: StoredRun) {
     const step = run.workflow.steps.find(({ id }) => id === run.stepId);
-    return step?.kind === "await" ? step : undefined;
+    if (step?.kind === "await") return step.delegates;
+    return step?.kind === "foreach" && step.parallel && step.each ? [step.each] : undefined;
   }
 
   private async launchDelegate(run: StoredRun, step: Extract<Step, { kind: "delegate" }>, agent: AgentPort, attempt: number, signal: AbortSignal,
-    validationError?: string) {
+    validationError?: string, key = step.id) {
     if (!agent.launchDelegate) throw new Error("This Paseo host cannot launch delegated tasks.");
     const rendered = renderPrompt(run, step.input);
     const task: DelegatedTask = { agentId: randomUUID(), messageId: randomUUID(), attempt, status: "running" };
@@ -278,7 +283,7 @@ export class Runner {
     const correction = validationError ? `\n\nThe previous attempt failed output validation: ${validationError}` : "";
     this.save(run, `Started delegate "${step.title}" (attempt ${attempt}).`, {
       ...rendered.record, prompt: withOutputs(rendered.record.prompt + correction, step, redactForRun(run)), ...details,
-    }, [step.id, task]);
+    }, [key, task]);
     try {
       await agent.launchDelegate({
         agentId: task.agentId, messageId: task.messageId, title: step.title,
@@ -286,12 +291,88 @@ export class Runner {
       });
     } catch (error) {
       const live = this.get(run.agentId);
-      if (live?.id === run.id && live.delegates[step.id]?.status === "running") {
+      if (live?.id === run.id && live.delegates[key]?.status === "running") {
         const reason = error instanceof Error ? redactForRun(live)(error.message) : "Agent launch failed.";
-        this.save(live, `Could not start delegate "${step.title}". ${reason}`, details, [step.id, { ...task, status: "failed" }]);
+        this.save(live, `Could not start delegate "${step.title}". ${reason}`, details, [key, { ...task, status: "failed" }]);
       }
     }
     if (!this.current(run)) await agent.stopDelegate?.(task.agentId).catch(() => undefined);
+  }
+
+  /** Gives the next item a clean slate, so one item's approval, results or retries never carry over to another. */
+  private async resetLoopBody(run: StoredRun, loop: ForeachStep, agent: AgentPort) {
+    const { body } = loopBody(run.workflow, loop);
+    const running = Object.entries(this.get(run.agentId)?.delegates ?? {})
+      .filter(([key, task]) => body.has(delegateStepId(key)) && task.status === "running");
+    await Promise.allSettled(running.map(([, task]) => agent.stopDelegate?.(task.agentId)));
+    if (!this.current(run)) return;
+    this.save(run);
+    for (const id of body) {
+      for (const state of [run.results, run.approvalReceipts, run.retries, run.loops]) delete state[id];
+    }
+    for (const key of Object.keys(run.delegates)) if (body.has(delegateStepId(key))) delete run.delegates[key];
+    this.store.put(run);
+  }
+
+  /** Starts one child agent per item, a few at a time. Returns true once every item has completed or run out of retries. */
+  private async runParallel(run: StoredRun, loop: ForeachStep, agent: AgentPort, signal: AbortSignal, turn?: Turn) {
+    const delegate = run.workflow.steps.find(({ id }) => id === loop.each);
+    if (delegate?.kind !== "delegate") throw new Error(`"${loop.title}" needs a Delegate step to run in parallel.`);
+    const limit = loop.concurrency ?? defaultConcurrency;
+    let state = Object.hasOwn(run.loops, loop.id) ? run.loops[loop.id] : undefined;
+    if (state) {
+      // Each return here follows a child agent finishing, so it cannot spin without progress.
+      run.transitions = 0;
+    } else {
+      const items = loopItems(run, loop);
+      if ((run.loopIterations += items.length) > maxLoopIterations) {
+        this.finish(run, "exhausted", `Reached the workflow loop limit (${maxLoopIterations} items).`);
+        return false;
+      }
+      await this.resetLoopBody(run, loop, agent);
+      if (!this.current(run)) return false;
+      state = run.loops[loop.id] = { items, index: 0 };
+      this.save(run, items.length ? `Running ${items.length} items, up to ${limit} at a time.` : "The list is empty. Skipping its steps.");
+    }
+    const { items } = state;
+    const tasks = () => this.get(run.agentId)?.delegates ?? {};
+    const taskFor = (index: number) => {
+      const key = delegateKey(delegate.id, index);
+      const saved = tasks();
+      return Object.hasOwn(saved, key) ? saved[key] : undefined;
+    };
+    const unsettled = (task?: DelegatedTask) => !task || task.status === "running"
+      || task.status === "failed" && task.attempt <= (delegate.maxRetries ?? 0);
+    const runningCount = () => items.filter((_, index) => taskFor(index)?.status === "running").length;
+    while (items.some((_, index) => unsettled(taskFor(index)))) {
+      for (let index = 0; index < items.length && runningCount() < limit; index++) {
+        const task = taskFor(index);
+        if (task?.status === "running" || !unsettled(task)) continue;
+        if (!await this.stillOwnsTurn(run, agent, turn)) return false;
+        run.results[loop.id] = { item: items[index], index: index + 1, total: items.length };
+        await this.launchDelegate(run, delegate, agent, (task?.attempt ?? 0) + 1, signal, task?.validationError,
+          delegateKey(delegate.id, index));
+        if (!this.current(run)) return false;
+      }
+      const running = runningCount();
+      if (running) {
+        const left = items.filter((_, index) => unsettled(taskFor(index))).length;
+        run.status = "waiting";
+        this.save(run, `Waiting for ${left} of ${items.length} items, ${running} running.`);
+        return false;
+      }
+    }
+    const results = items.map((value, index) => {
+      const task = taskFor(index);
+      return task?.status === "completed" ? { ...task.outputs, value, status: "completed" } : { value, status: "failed" };
+    });
+    const completed = results.filter(({ status }) => status === "completed").length;
+    delete run.loops[loop.id];
+    run.results[loop.id] = { total: items.length, completed, failed: items.length - completed, results };
+    if (items.length) this.save(run, `Finished all ${items.length} items: ${completed} completed, ${items.length - completed} failed.`, {
+      nextStepId: loop.next ?? undefined, outputs: historyValues(run.results[loop.id], redactForRun(run)),
+    });
+    return true;
   }
 
   private async advance(run: StoredRun, target: string | null, agent: AgentPort, turn?: Turn, silent = false, observed?: string | null) {
@@ -325,6 +406,37 @@ export class Runner {
             run.status = "awaiting-input";
             this.save(run, "Waiting for your decision.", rendered.record);
             return;
+          }
+          case "foreach": {
+            if (step.parallel) {
+              if (!await this.runParallel(run, step, agent, signal, turn)) return;
+              target = step.next;
+              break;
+            }
+            const loop = Object.hasOwn(run.loops, step.id) ? run.loops[step.id] : undefined;
+            const items = loop?.items ?? loopItems(run, step);
+            const index = loop ? loop.index + 1 : 0;
+            if (index >= items.length) {
+              delete run.loops[step.id];
+              this.save(run, items.length ? `Finished all ${items.length} items.` : "The list is empty. Skipping its steps.",
+                { nextStepId: step.next ?? undefined });
+              target = step.next;
+              break;
+            }
+            if (++run.loopIterations > maxLoopIterations) {
+              this.finish(run, "exhausted", `Reached the workflow loop limit (${maxLoopIterations} items).`);
+              return;
+            }
+            await this.resetLoopBody(run, step, agent);
+            if (!this.current(run)) return;
+            run.loops[step.id] = { items, index };
+            run.results[step.id] = { item: items[index], index: index + 1, total: items.length };
+            run.transitions = 0;
+            this.save(run, `Item ${index + 1} of ${items.length}.`, {
+              nextStepId: step.each ?? undefined, outputs: historyValues(run.results[step.id], redactForRun(run)),
+            });
+            target = step.each;
+            break;
           }
           case "delegate":
             if (!Object.hasOwn(run.delegates, step.id)) {
@@ -545,6 +657,18 @@ function renderPrompt(run: StoredRun, template: string) {
     return bindings[name];
   }, run.approvalReceipts);
   return { text, record: { prompt: redact(redacted).slice(0, 50000), bindings: Object.keys(bindings).length ? bindings : undefined } };
+}
+
+function loopItems(run: StoredRun, step: ForeachStep): InputValue[] {
+  const [kind, source, field] = step.items.split(".");
+  const values = kind === "input" ? run.inputs : Object.hasOwn(run.results, source) ? run.results[source] : {};
+  const key = kind === "input" ? source : field;
+  const value = Object.hasOwn(values, key) ? values[key] : null;
+  const items = typeof value === "string" ? value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean)
+    : value === null ? [] : value;
+  if (!Array.isArray(items)) throw new Error(`"${step.title}" needs a list, or text with one item per line.`);
+  if (items.length > maxLoopItems) throw new Error(`"${step.title}" can repeat over at most ${maxLoopItems} items.`);
+  return items;
 }
 
 function redactForRun(run: StoredRun) {

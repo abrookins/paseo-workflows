@@ -123,7 +123,9 @@ export default function contribute(server: PluginServerContext) {
   async function start(options: RunOptions, paseo: Paseo) {
     const definition = (await definitions()).find(({ id }) => id === options.workflowId);
     if (!definition) throw new Error("Save the workflow before running it.");
-    await loadCredentials();
+    // A run needs the judge only when it can reach a Decision before its next checkpoint.
+    const entry = options.stepId ?? definition.steps.find(({ kind }) => kind === "start")?.id ?? null;
+    if (reachesDecision(definition, entry)) await loadCredentials();
     return summarize(await runner.start(definition, options, agentPort(paseo, options.agentId)));
   }
 
@@ -214,7 +216,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const create = defineAgentTool({
     name: "workflows_create",
-    description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End. For typed run inputs, declare an OpenAPI 3.1 object inputSchema and reference values as {{input.name}}. For validated Agent and Delegate results, declare an object outputSchema on the step and reference its properties as {{step.id.name}}.",
+    description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End. For typed run inputs, declare an OpenAPI 3.1 object inputSchema and reference values as {{input.name}}. For validated Agent and Delegate results, declare an object outputSchema on the step and reference its properties as {{step.id.name}}. To repeat steps for every item in a list, add a foreach step: set items to a list reference such as input.services or step.id.name, route each to the first repeated step, route the last repeated step back to the foreach step, and reference the current item as {{step.id.item}}. Set parallel to true to give each item its own child agent: route each to one delegate step that routes back to the foreach step, set concurrency from 1 to 20, and read {{step.id.results}} afterwards.",
     input: z.object({ workflow: draftWorkflowSchema, layout: workflowLayoutSchema.optional() }),
     async execute({ workflow, layout }) {
       await definitions();

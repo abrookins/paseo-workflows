@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { defaultRetryMessage, editableKinds, fieldName, retryLimit, routes, stepTypes, type CheckpointStep, type ResultStep, type Step, type StepKind, type Workflow } from "../shared/workflow";
+import { defaultConcurrency, defaultRetryMessage, editableKinds, fieldName, maxLoopItems, retryLimit, routes, stepTypes, type CheckpointStep, type ResultStep, type Step, type StepKind, type Workflow } from "../shared/workflow";
+import { inputFields } from "../shared/inputs";
 import type { SchemaDraft } from "./edit-history";
 
 const descriptions: Record<StepKind, string> = {
@@ -10,6 +11,7 @@ const descriptions: Record<StepKind, string> = {
   decision: "Judge the completed agent turn and follow the selected outcome.",
   retry: "Continue with the active agent, up to the retry limit.",
   checkpoint: "Pause the run until you approve or decline.",
+  foreach: "Repeat the steps on its Each item route once for every item in a list.",
   end: "Complete the workflow.",
 };
 
@@ -125,6 +127,22 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
         <StepSchemaEditor key={step.id} step={step} draft={stepSchemaDraft} edit={editStepSchema} />
         {step.inputSchema && <p className="help">Reference an answer as { `{{step.${step.id}.name}}` }.</p>}
       </>}
+      {step.kind === "foreach" && <>
+        <label className="field">List to repeat over<input value={step.items} maxLength={120} list="loop-lists"
+          placeholder="input.services" onChange={(event) => update({ ...step, items: event.target.value.trim() }, event.currentTarget)} /></label>
+        <datalist id="loop-lists">{listSources(workflow).map((name) => <option key={name} value={name} />)}</datalist>
+        <p className="help">Choose a run input or an earlier step’s result. Use a list, or text with one item per line. A run repeats over at most {maxLoopItems} items.</p>
+        <p className="help">Reference the current item as { `{{step.${step.id}.item}}` }, with { `{{step.${step.id}.index}}` } and { `{{step.${step.id}.total}}` } for progress.</p>
+        <label className="switch"><input type="checkbox" checked={step.parallel ?? false}
+          onChange={(event) => update({ ...step, parallel: event.target.checked || undefined })} /> Run items in parallel</label>
+        {step.parallel ? <>
+          <label className="field">Items at once<input type="number" min={1} max={20} value={step.concurrency ?? defaultConcurrency}
+            onChange={(event) => update({ ...step, concurrency: Math.max(1, Math.min(20, readCount(event.target.value) ?? defaultConcurrency)) },
+              event.currentTarget)} /></label>
+          <p className="help">Connect Each item to one Delegate step that routes back to this step. Each item gets its own child agent, and a failed item does not stop the others.</p>
+          <p className="help">After the list is finished, { `{{step.${step.id}.results}}` } holds one entry per item with its value, status and the Delegate’s results. Repeat over it with another For each step to approve items one by one.</p>
+        </> : <p className="help">Connect the last step for each item back to this step. Results, approvals and retries from one item are cleared before the next.</p>}
+      </>}
       {step.kind === "decision" && <>
         <div className="judge"><span className="judge-indicator" /><strong>Luna</strong><span>Decision endpoint</span></div>
         <label className="field">Judge prompt<textarea rows={8} value={step.prompt} maxLength={20000}
@@ -146,7 +164,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
     </div>
     {links.length > 0 && <div className="section">
       <div className="section-head">
-        <h3>{step.kind === "decision" ? "Outcomes" : "Next step"}</h3>
+        <h3>{step.kind === "decision" ? "Outcomes" : step.kind === "foreach" ? "Routes" : "Next step"}</h3>
         {step.kind === "decision" && <button className="button small" type="button" disabled={step.outcomes.length >= 20}
           onClick={() => update({ ...step, outcomes: [...step.outcomes, {
             id: newId(), label: "New outcome", target: null,
@@ -214,6 +232,14 @@ function StepSchemaEditor({ step, draft, edit }: {
       onChange={(event) => edit(step, event.target.value, event.currentTarget)} /></label>
     {draft?.error && <p className="run-error" role="alert">{draft.error}</p>}
   </details>;
+}
+
+function listSources(workflow: Workflow) {
+  return [
+    ...inputFields(workflow).map(({ name }) => `input.${name}`),
+    ...workflow.steps.flatMap((step) => step.kind === "agent" || step.kind === "delegate"
+      ? (step.outputSchema ? Object.keys(step.outputSchema.properties ?? {}) : step.outputs ?? []).map((name) => `step.${step.id}.${name}`) : []),
+  ];
 }
 
 function readCount(raw: string) {

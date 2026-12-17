@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { agentOptionLabel, isRunning, runSummarySchema, type RunAgent, type RunSummary } from "../shared/run";
-import { stepTypes, waitsForTurnOnEntry, type InputValues, type Workflow } from "../shared/workflow";
+import { delegateStepId, stepTypes, waitsForTurnOnEntry, type InputValues, type Workflow } from "../shared/workflow";
 import { preflight } from "../shared/authoring";
 import { inputFields, readInputFields } from "../shared/inputs";
 import { InputFields } from "./input-fields";
@@ -126,7 +126,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
             ? ` · ${Math.round((Date.parse(events.at(-1)!.time) - Date.parse(events[0].time)) / 1000)}s` : "";
           return <li key={id}><button className="button small" type="button"
             onClick={() => send({ type: "run.openDelegate", agentId: task.agentId })}>
-            {workflow.steps.find((step) => step.id === id)?.title || id}
+            {workflow.steps.find((step) => step.id === delegateStepId(id))?.title || id}{id.includes("#") ? ` · item ${Number(id.split("#")[1]) + 1}` : ""}
           </button> {task.status}{elapsed}{task.attempt > 1 ? ` · attempt ${task.attempt}` : ""}</li>;
         })}
       </ul>}

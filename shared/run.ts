@@ -104,6 +104,8 @@ export const storedRunSchema = runSummarySchema.extend({
   approvalReceipts: z.record(z.string(), approvalReceiptSchema).default({}),
   pendingDecision: pendingDecisionSchema.optional(),
   delegates: z.record(z.string(), delegateSchema).default({}),
+  loops: z.record(z.string(), z.object({ items: z.array(z.json()), index: z.number().int().nonnegative() })).default({}),
+  loopIterations: z.number().int().nonnegative().default(0),
 });
 
 export const historyRunSchema = runSummarySchema.pick({ id: true, workflowId: true, agentId: true, status: true }).extend({

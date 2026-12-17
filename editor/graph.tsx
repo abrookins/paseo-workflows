@@ -4,7 +4,7 @@ import {
   getSmoothStepPath, useInternalNode, useNodesStore, useReactFlow, useViewportStore, type Edge, type EdgeProps, type Node, type NodeProps,
   type OnConnect, type OnDelete, type OnEdgesChange, type OnNodesChange,
 } from "@xyflow/react";
-import { loopRoutes, removeStep, routes, setRoute, stepTypes, type Step, type Workflow } from "../shared/workflow";
+import { defaultConcurrency, delegateStepId, loopRoutes, removeStep, routes, setRoute, stepTypes, type Step, type Workflow } from "../shared/workflow";
 import { compactSubagentPositions, groupSubagents, subagentStatus, type SubagentGroup, type SubagentRun } from "./subagents";
 
 type GroupData = { group: SubagentGroup; selected: string | null; select?: (id: string) => void; run?: SubagentRun };
@@ -26,6 +26,10 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({ data: { step, retryCou
     decision: "Luna · judge a turn",
     retry: step.kind === "retry" && step.corrections ? "Generate corrections" : "Send retry instructions",
     checkpoint: "Wait for your decision",
+    foreach: step.kind !== "foreach" || !step.items ? "Choose a list"
+      : readyResults !== undefined ? `${readyResults} ${readyResults === 1 ? "item" : "items"} done`
+        : step.parallel ? `Run up to ${step.concurrency ?? defaultConcurrency} items at once from ${step.items}`
+          : `Repeat for each item in ${step.items}`,
     end: "Workflow complete",
   };
   return (
@@ -44,6 +48,12 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({ data: { step, retryCou
     </div>
   );
 });
+
+/** Counts finished items for a parallel loop, or nothing when the run has not started one. */
+function parallelProgress(run: SubagentRun, delegate: string | null) {
+  const items = Object.entries(run.delegates).filter(([key]) => key.includes("#") && delegateStepId(key) === delegate);
+  return items.length ? items.filter(([, task]) => task.status === "completed").length : undefined;
+}
 
 function SubagentCard({ group, selected, select, run }: GroupData) {
   const [expanded, setExpanded] = useState(false);
@@ -205,7 +215,8 @@ export function Graph({ workflow, selected, selectedRoute, select, edit, connect
       origin: group ? [0, 0.5] : [0, 0], type: "workflow",
       data: { step, retryCount: step.kind === "retry" ? step.maxRetries ?? defaultRetries : 0,
         readyResults: step.kind === "await" && subagentRun
-          ? step.delegates.filter((id) => subagentStatus(subagentRun, id) === "Done").length : undefined,
+          ? step.delegates.filter((id) => subagentStatus(subagentRun, id) === "Done").length
+          : step.kind === "foreach" && step.parallel && subagentRun ? parallelProgress(subagentRun, step.each) : undefined,
         subagents: group ? { group, selected, select, run: subagentRun } : undefined },
       selected: !group && step.id === selected,
       selectable: !group, draggable: group ? false : undefined,
