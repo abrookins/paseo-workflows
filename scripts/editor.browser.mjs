@@ -4,6 +4,67 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 import { createWorkflow, stepTypes } from "../shared/workflow.ts";
 
+test("keeps new workflows private by default and resumes a shared checkpoint on the selected agent", { timeout: 20000 }, async (t) => {
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1360, height: 910 } });
+  page.setDefaultTimeout(5000);
+  const workflow = createWorkflow("handoff", "Review release notes");
+  const entry = {
+    runId: "42ffea83-8ff2-4468-b447-d3ef03abf408", revision: "e957a2fa-e349-4c1c-9a5b-eaa032346836",
+    status: "awaiting-input", step: "Approve notes", updatedAt: "2026-12-01T14:00:00Z",
+    interrupted: false, available: true, agentId: "origin", agentTitle: "Release editor",
+  };
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:880px;border:0"></iframe>
+    <script>
+      const entry = ${JSON.stringify(entry)};
+      window.messages = [];
+      window.addEventListener("message", ({data, source}) => {
+        messages.push(data);
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.load", workflow: ${JSON.stringify(workflow)}, isNew: true });
+        if (data.type === "workflow.save") reply({ type: "workflow.saved", ok: true });
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "new", label: "Reviewer", running: false }] });
+        if (data.type === "run.shared") reply({ type: "run.shared.list", runs: [entry] });
+        if (data.type === "run.resume") reply({ type: "run.result", agentId: data.agentId, action: true,
+          run: { id: entry.runId, agentId: data.agentId, title: "Review release notes", workflowId: "handoff", stepId: "review",
+            retries: {}, events: [], status: entry.status, checkpoint: { id: entry.revision, message: "Publish these notes?" } } });
+      });
+    </script>` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  assert.equal(await frame.getByLabel("Visibility").inputValue(), "private");
+  await frame.getByLabel("Visibility").selectOption("shared");
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await frame.getByText("Saved", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => messages.find(({ type }) => type === "workflow.save").workflow.visibility), "shared");
+  await frame.getByRole("button", { name: "Run", exact: true }).click();
+  await frame.getByText("Waiting for a decision").waitFor();
+  const resume = frame.getByRole("button", { name: "Resume on this agent" });
+  await resume.waitFor();
+  await page.evaluate((item) => {
+    document.querySelector("#builder").contentWindow.postMessage({ type: "run.shared.list", runs: [item] }, "*");
+  }, { ...entry, interrupted: true, status: "waiting" });
+  const confirm = frame.getByRole("checkbox", { name: /I checked for partial work/ });
+  await confirm.waitFor();
+  assert.equal(await resume.isDisabled(), true);
+  await confirm.check();
+  assert.equal(await resume.isEnabled(), true);
+  await confirm.uncheck();
+  await page.evaluate((item) => {
+    document.querySelector("#builder").contentWindow.postMessage({ type: "run.shared.list", runs: [item] }, "*");
+  }, entry);
+  await confirm.waitFor({ state: "detached" });
+  await resume.click();
+  await frame.getByText("Publish these notes?").waitFor();
+  assert.deepEqual(await page.evaluate(() => messages.filter(({ type }) => ["run.start", "run.resume", "run.checkpoint"].includes(type))),
+    [{ type: "run.resume", agentId: "new", runId: entry.runId, revision: entry.revision, confirmRetry: false }]);
+});
+
 test("shows parallel subagents and their run and history status without editing the workflow", { timeout: 20000 }, async (t) => {
   const workflow = createWorkflow("parallel-test", "Parallel sweep");
   const ids = ["prod", "dev", "ci"];

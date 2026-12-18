@@ -95,6 +95,43 @@ In a supported Paseo agent session, ask the agent to build or inspect a workflow
 | `workflows_observe`, `workflows_status` | Attach a saved workflow to the current agent’s turn and check its run status. |
 | `workflows_pending` | Find runs on the same host that need a checkpoint answer or can retry a decision. Open **Pending workflow actions** in Paseo to act on them. |
 
+## Private and shared workflows
+
+New workflows default to **Private**. Their definitions, versions, current runs and history stay in files under `~/.paseo/workflows/` on this daemon, even when Redis is configured. Existing files are never copied into Redis automatically. Decisions still send evidence to OpenAI.
+
+For shared workflows, configure each participating daemon to use the same Redis and prefix in `~/.paseo/workflows/storage.json`.
+
+```json
+{ "redisUrl": "redis://127.0.0.1:6379", "prefix": "paseo-workflows:" }
+```
+
+For different machines, replace the loopback address with a Redis endpoint they can all reach. The daemon environment variables `WORKFLOWS_REDIS_URL` and `WORKFLOWS_REDIS_PREFIX` override the file. Reload the plugin after configuring it.
+
+**Use a trusted Redis deployment.** Anyone with access to this prefix can see and modify shared definitions, inputs, results, agent instructions, decisions and history, and can take over available runs. Avoid secrets in workflow data. Configure Redis persistence, backups and a no-eviction policy for run state. This implementation uses a single Redis instance and has no per-user permissions.
+
+### Hand off a run
+
+1. In **New workflow → Settings**, choose **Shared · Redis** before saving. To share a copy of an existing private workflow, export its JSON, import it into a new workflow, review it and choose Shared. Its private versions and runs stay local.
+2. Start the shared workflow on the first host. A human checkpoint automatically makes the run available once outstanding delegates finish. For a planned transfer between steps, select **Hand off after this step** in the Run panel while the agent is working.
+3. On the other host, open the same workflow and select **Run**. Choose an idle agent and click **Resume on this agent** under **Shared runs**. A pending checkpoint still requires an answer. A planned handoff continues at the next step.
+
+The run keeps its ID, original definition, inputs, structured results, approvals, loop progress, decision evidence and history. Use explicit output bindings such as `{{step.research.summary}}` so a fresh agent has the context it needs. Files, checkout changes, credentials and the agent conversation stay on their original machine.
+
+### Recover from interruption
+
+A host renews its 30-second lease every 10 seconds. If the daemon dies, wait for the lease to expire and refresh the Run panel. Closing an agent can release the run sooner. **Stop workflow** ends a run permanently.
+
+Review partial work before confirming a retry. Redis rejects stale writes after a takeover, but an earlier agent or child may already have performed external actions. Check those actions before retrying unfinished tasks. There is no automatic dispatch or replay.
+
+Existing Redis definitions are treated as shared. If local files have the same workflow ID, the local definition takes precedence on that host. Runs created by older host-specific versions lack a portable continuation and cannot be transferred. Switching storage does not remove data that older versions already copied to Redis.
+
+To run the Redis tests, point them at a Redis where they can write and delete keys under their own prefix:
+
+```sh
+WORKFLOWS_TEST_REDIS_URL=redis://127.0.0.1:6379 npm run test:redis
+```
+
+
 ## Run data and OpenAI
 
-Workflows stores definitions, versions, and run history on the Paseo daemon. Decisions send relevant turn messages and tool status to OpenAI. Workflows redacts common credential patterns in this evidence. Select **Include shell output excerpts** in the run panel to include excerpts from shell commands in the evidence sent for that run.
+Decisions send relevant turn messages and tool status to OpenAI. Workflows redacts common credential patterns in this evidence. Select **Include shell output excerpts** in the run panel to include excerpts from shell commands in the evidence sent for that run.

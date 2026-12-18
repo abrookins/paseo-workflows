@@ -76,6 +76,7 @@ export const runEventSchema = z.object({
   checkpoint: z.object({ choice: checkpointChoice, response: z.string(), receipt: approvalReceiptSchema.optional() }).optional(),
 });
 export const runSummarySchema = z.object({
+  handoff: z.enum(["available", "requested", "released"]).optional(),
   id: z.string(),
   workflowId: z.string(),
   title: z.string(),
@@ -87,6 +88,18 @@ export const runSummarySchema = z.object({
   checkpoint: z.object({ id: z.string().uuid(), message: z.string(), inputSchema: inputSchema.optional() }).nullable().optional(),
   decisionRetry: decisionTarget.optional(),
   delegates: z.record(z.string(), delegateSchema.omit({ messageId: true, outputs: true, validationError: true })).default({}),
+});
+
+export const sharedRunInfoSchema = z.object({
+  runId: z.string().uuid(), revision: z.string().uuid(), agentId: z.string(),
+  agentTitle: z.string().optional(), step: z.string(), status: runStatusSchema,
+  updatedAt: z.string(), available: z.boolean(), interrupted: z.boolean(),
+});
+export type SharedRunInfo = z.output<typeof sharedRunInfoSchema>;
+export const handoffInput = runTargetSchema.extend({ requested: z.boolean() });
+export const resumeInput = z.object({
+  workflowId: runOptionsSchema.shape.workflowId, agentId: runOptionsSchema.shape.agentId,
+  runId: z.string().uuid(), revision: z.string().uuid(), confirmRetry: z.boolean().default(false),
 });
 
 export const storedRunSchema = runSummarySchema.extend({
@@ -105,6 +118,12 @@ export const storedRunSchema = runSummarySchema.extend({
   pendingDecision: pendingDecisionSchema.optional(),
   delegates: z.record(z.string(), delegateSchema).default({}),
   loops: z.record(z.string(), z.object({ items: z.array(z.json()), index: z.number().int().nonnegative() })).default({}),
+  // Only shared runs carry a portable continuation. Never infer it from the redacted event log.
+  shared: z.object({
+    revision: z.string().uuid(), execution: z.string().uuid(), cursor: z.string().nullable(),
+    evidence: z.string().optional(), review: z.string().optional(),
+    prompt: z.string().optional(),
+  }).optional(),
   loopIterations: z.number().int().nonnegative().default(0),
 });
 
@@ -127,6 +146,8 @@ export type RunOptions = z.output<typeof runOptionsSchema>;
 export type RunSummary = z.output<typeof runSummarySchema>;
 export type StoredRun = z.output<typeof storedRunSchema>;
 export type RunEvent = z.output<typeof runEventSchema>;
+export const hasActiveDelegates = (run: StoredRun) => Object.values(run.delegates).some((task) => task.status === "running");
+export const needsRecovery = (run: StoredRun) => hasActiveDelegates(run) || (!run.checkpoint && run.handoff !== "released");
 export const isRunning = (status: RunSummary["status"]) => status === "waiting" || status === "judging" || status === "awaiting-input";
 export const canRetryDecision = (run: StoredRun) => (run.status === "error" || run.status === "paused")
   && run.pendingDecision?.stepId === run.stepId;

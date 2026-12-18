@@ -44,7 +44,8 @@ export async function simulate(workflow: Workflow, options: z.output<typeof simu
   });
   const agentId = "preview";
   try {
-    let run = await runner.start(workflow, runOptionsSchema.parse({ ...options, workflowId: workflow.id, agentId }), agent);
+    // Preview never claims a real run, even for a shared definition.
+    let run = await runner.start({ ...workflow, visibility: "private" }, runOptionsSchema.parse({ ...options, workflowId: workflow.id, agentId }), agent);
     while (run.status === "waiting" || run.status === "awaiting-input") {
       if (run.status === "awaiting-input") {
         const answer = options.checkpoints[checkpointIndex++];

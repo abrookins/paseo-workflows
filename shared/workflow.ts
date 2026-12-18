@@ -51,6 +51,7 @@ const variants = [
 ] as const;
 export const stepSchema = z.discriminatedUnion("kind", variants);
 const workflowFields = {
+  visibility: z.enum(["private", "shared"]).optional().describe("Defaults to private. Share the workflow and runs only when requested."),
   id: z.string().max(100),
   title: z.string().max(100),
   defaultRetries: retries,

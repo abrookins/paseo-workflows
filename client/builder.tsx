@@ -7,6 +7,7 @@ import { z } from "zod";
 import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
 import { agentLocation, runOptionsSchema, type RunAgent } from "../shared/run";
 import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
+import { requestHandoff, listSharedRuns, resumeRun } from "../shared/contracts";
 import { editorHtml } from "./editor.generated";
 
 export const builderParams = z.object({ workflowId: z.string().optional(), agentId: z.string().optional() });
@@ -19,6 +20,9 @@ const incoming = z.discriminatedUnion("type", [
   getWorkflowVersion.input.omit({ workflowId: true }).extend({ type: z.literal("versions.get") }),
   restoreWorkflowVersion.input.omit({ workflowId: true }).extend({ type: z.literal("versions.restore") }),
   z.object({ type: z.literal("run.agents") }),
+  z.object({ type: z.literal("run.shared") }),
+  requestHandoff.input.extend({ type: z.literal("run.handoff") }),
+  resumeRun.input.omit({ workflowId: true }).extend({ type: z.literal("run.resume") }),
   z.object({ type: z.literal("run.get"), agentId: z.string().max(128) }),
   z.object({ type: z.literal("run.start"), options: runOptionsSchema }),
   z.object({ type: z.literal("run.stop"), agentId: z.string().max(128), id: z.string().max(128) }),
@@ -67,6 +71,9 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
   const restoreVersion = useRpc(restoreWorkflowVersion);
   const run = useRpc(startWorkflow);
   const lookup = useRpc(getRun);
+  const listShared = useRpc(listSharedRuns);
+  const resume = useRpc(resumeRun);
+  const handoff = useRpc(requestHandoff);
   const stop = useRpc(stopRun);
   const answer = useRpc(answerCheckpoint);
   const retry = useRpc(retryWorkflowDecision);
@@ -205,18 +212,31 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
             frame.current?.postMessage({ type: "run.agents", agents });
             return;
           }
+          if (data.type === "run.shared" || data.type === "run.resume") {
+            if (baseline.current?.visibility !== "shared") throw new Error("Save a shared workflow first.");
+            const workflowId = baseline.current.id;
+            if (data.type === "run.shared") {
+              frame.current?.postMessage({ type: "run.shared.list", runs: await listShared({ workflowId }) });
+            } else {
+              const { agentId, runId, revision, confirmRetry } = data;
+              const result = await resume({ workflowId, agentId, runId, revision, confirmRetry });
+              frame.current?.postMessage({ type: "run.result", agentId, run: result, action: true });
+            }
+            return;
+          }
           if (data.type === "run.start") {
             if (!baseline.current || data.options.workflowId !== baseline.current.id) throw new Error("Save this workflow before running it.");
             frame.current?.postMessage({ type: "run.result", agentId: data.options.agentId, run: await run(data.options), action: true });
             return;
           }
           const result = data.type === "run.get" ? await lookup({ agentId: data.agentId })
+            : data.type === "run.handoff" ? await handoff(requestHandoff.input.parse(data))
             : data.type === "run.checkpoint" ? await answer(answerCheckpoint.input.parse(data))
               : data.type === "run.retry-decision" ? await retry(retryWorkflowDecision.input.parse(data))
               : await stop({ agentId: data.agentId, id: data.id });
           frame.current?.postMessage({ type: "run.result", agentId: data.agentId, run: result, action: data.type !== "run.get" });
         } catch (failure) {
-          frame.current?.postMessage({ type: "run.error", error: errorText(failure), action: data.type !== "run.get" });
+          frame.current?.postMessage({ type: "run.error", error: errorText(failure), action: data.type !== "run.get" && data.type !== "run.shared" });
         }
       }}
     />

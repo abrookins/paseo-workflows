@@ -241,7 +241,7 @@ function App() {
         setNotice("Paste a workflow definition with a name, steps, and valid connections.");
         return;
       }
-      editDraft(() => ({ workflow: { ...result.data, id: workflow.id } }));
+      editDraft(() => ({ workflow: { ...result.data, id: workflow.id, visibility: workflow.visibility } }));
       workflowJson.current.value = "";
       setSelected(null);
       setArrangement((value) => value + 1);
@@ -313,7 +313,7 @@ function App() {
     <header className="masthead">
       <div className="heading">
         <span className="brand" aria-hidden>⤨</span>
-        <div className="title-block"><span className="eyebrow">WORKFLOWS</span><h1>{workflow.title || "Untitled workflow"}</h1></div>
+        <div className="title-block"><span className="eyebrow">{workflow.visibility === "shared" ? "SHARED WORKFLOW" : "WORKFLOWS"}</span><h1>{workflow.title || "Untitled workflow"}</h1></div>
         {(saving || saveStatus !== "ready") && <span className={`save-state ${saveStatus}`} role="status">{saving ? "Saving…" : ({
           ready: "", dirty: "Unsaved", saved: "Saved", error: "Save failed",
         })[saveStatus]}</span>}
@@ -378,6 +378,7 @@ function App() {
             connect={connect}
             add={add} newId={newId} remove={(id) => { change((current) => removeStep(current, id)); setSelected(null); setMode("settings"); }}
             defaults={(count, group) => change((current) => ({ ...current, defaultRetries: count }), group)}
+            visibility={embedded && savedTitle === null && !saving ? (value) => change((current) => ({ ...current, visibility: value })) : undefined}
             rename={(title, group) => change((current) => ({ ...current, title }), group)}
             setInputs={(inputs, group) => change((current) => ({ ...current, inputs }), group)}
             schemaText={schemaDraftText(history.current)}
@@ -401,7 +402,7 @@ function App() {
       if (deletion === "pending") event.preventDefault();
     }}>
       <h2 id="delete-heading">Delete {savedTitle}?</h2>
-      <p>The saved workflow will be removed. Run history will stay on disk.</p>
+      <p>The saved workflow will be removed. Run history will be kept.</p>
       {unsaved && <p>Unsaved edits will be discarded.</p>}
       {deleteError && <p className="run-error" role="alert">{deleteError}</p>}
       <div className="outcome-buttons">

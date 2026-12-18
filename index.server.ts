@@ -1,5 +1,6 @@
 import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } from "@getpaseo/plugin/server";
-import { homedir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listPendingRuns, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
@@ -7,6 +8,9 @@ import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring"
 import { canRetryDecision, pendingRunAction, pendingRunsInput, runOptionsSchema, runSummarySchema, type RunOptions } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
 import { draftWorkflowSchema, exampleWorkflow, routes, workflowLayoutSchema, type Workflow } from "./shared/workflow";
+import { requestHandoff, listSharedRuns, resumeRun } from "./shared/contracts";
+import { RedisBackend, storageConfig } from "./server/redis-store";
+import { WorkspaceStore } from "./server/workspace-store";
 import { apiKey, openai, verifyOpenAIFile } from "./server/openai";
 import { scrub } from "./server/evidence";
 import { validateWorkflowSchemas } from "./server/inputs";
@@ -77,13 +81,26 @@ export default function contribute(server: PluginServerContext) {
   const legacy = server.registerSettings(workflowSettings);
   const credentials = server.registerSettings(credentialSettings);
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
-  const store = new Store(process.env.WORKFLOWS_STATE_DIR || join(home, "workflows"));
-  store.restore();
+  const stateDir = process.env.WORKFLOWS_STATE_DIR || join(home, "workflows");
+  const storage = storageConfig(stateDir);
+  const backend = storage.redisUrl
+    ? new RedisBackend({ url: storage.redisUrl, prefix: storage.prefix, hostId: hostId(home) })
+    : undefined;
+  const store = new WorkspaceStore(new Store(stateDir), backend);
+  store.local.restore();
+  // A disconnected Redis must not block private workflows. The client retries in the background.
+  const opening = backend?.open().catch((error: unknown) => console.error("[workflows] Could not open Redis.", error));
+  const ready = opening ? Promise.race([opening, new Promise<void>((resolve) => setTimeout(resolve, 1000))]) : Promise.resolve();
+  async function syncAgent(agentId: string) {
+    const run = store.get(agentId);
+    if (run?.shared) await store.sync(run).catch((error) => console.error("[workflows] Could not save shared progress.", error));
+  }
   const judge = openai(loadCredentials);
   const runner = new Runner(store, judge);
   let seeded: Promise<unknown> | undefined;
 
   async function definitions() {
+    await ready;
     seeded ??= legacy.read().then((previous) =>
       store.definitions(() => previous.status === "ready" ? previous.values.workflows : [exampleWorkflow()]));
     try {
@@ -133,23 +150,29 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listWorkflows, definitions);
   server.handle(saveWorkflow, async ({ workflow, previous }) => {
     await definitions();
-    return store.saveDefinition(workflow, previous);
+    const saved = store.saveDefinition(workflow, previous);
+    if (saved.visibility === "shared") await backend?.flush();
+    return saved;
   });
   server.handle(deleteWorkflow, async ({ previous }) => {
     await definitions();
-    return store.deleteDefinition(previous);
+    const removed = store.catalog(previous.id).deleteDefinition(previous);
+    if (previous.visibility === "shared") await backend?.flush();
+    return removed;
   });
   server.handle(listWorkflowVersions, async ({ workflowId }) => {
     await definitions();
-    return store.workflowVersions(workflowId);
+    return store.catalog(workflowId).workflowVersions(workflowId);
   });
   server.handle(getWorkflowVersion, async ({ workflowId, version }) => {
     await definitions();
-    return store.workflowVersion(workflowId, version);
+    return store.catalog(workflowId).workflowVersion(workflowId, version);
   });
   server.handle(restoreWorkflowVersion, async ({ workflowId, version, revision }) => {
     await definitions();
-    return store.restoreDefinition(workflowId, version, revision);
+    const restored = store.catalog(workflowId).restoreDefinition(workflowId, version, revision);
+    if (restored.visibility === "shared") await backend?.flush();
+    return restored;
   });
   server.handle(getRun, ({ agentId }) => {
     const run = runner.get(agentId);
@@ -159,6 +182,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(listRunHistory, ({ workflowId, cursor }) => store.history(workflowId, cursor));
   server.handle(getRunLog, ({ workflowId, agentId, runId }) => store.historyLog(workflowId, agentId, runId));
   server.handle(reviewDecision, async ({ workflowId, agentId, runId, eventId, prompt }) => {
+    await ready;
     const event = store.historyLog(workflowId, agentId, runId)?.events.find(({ id }) => id === eventId);
     if (!event?.outcome || !event.judgment) throw new Error("This decision has no saved evidence.");
     const { decision, evidence } = event.judgment;
@@ -168,6 +192,15 @@ export default function contribute(server: PluginServerContext) {
     }
     const result = await judge.decide({ ...decision, prompt }, evidence, signal);
     return { text: decision.outcomes.find(({ id }) => id === result.outcomeId)!.label, confidence: result.confidence };
+  });
+  server.handle(requestHandoff, async (input) => summarize(await runner.handoff(input)));
+  server.handle(listSharedRuns, async ({ workflowId }) => {
+    await ready;
+    return store.listShared(workflowId);
+  });
+  server.handle(resumeRun, async (input, { paseo }) => {
+    await ready;
+    return summarize(await runner.resume(input, agentPort(paseo, input.agentId)));
   });
   server.handle(startWorkflow, (options, { paseo }) => start(options, paseo));
   server.handle(answerCheckpoint, async (input, { paseo }) => {
@@ -182,7 +215,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(retryWorkflowDecision, async (input, { paseo }) =>
     summarize(await runner.retryDecision(input, agentPort(paseo, input.agentId))));
   server.handle(stopRun, async ({ agentId, id }, { paseo }) => {
+    await ready;
     const run = runner.stop(agentId, id);
+    await store.sync(run);
     if (run.status === "stopped" && run.messageId) {
       // Only withdraw this workflow's message if a concurrent user turn left it queued.
       await paseo.agents.ref(agentId).queue.withdraw(run.messageId).catch(() => undefined);
@@ -195,14 +230,14 @@ export default function contribute(server: PluginServerContext) {
     name: "workflows_list", description: "List the workflow definitions and their entry steps on this Paseo host.",
     input: z.object({}),
     async execute() {
-      return { structuredContent: (await definitions()).map(({ id, title, steps }) => ({
-        id, title, steps: steps.map(({ id, title, kind }) => ({ id, title, kind })),
+      return { structuredContent: (await definitions()).map(({ id, title, steps, visibility }) => ({
+        id, title, visibility: visibility ?? "private", steps: steps.map(({ id, title, kind }) => ({ id, title, kind })),
       })) };
     },
   });
   const workflowId = z.string().min(1).max(100);
   const describe = (id: string) => {
-    const saved = store.definition(id);
+    const saved = store.catalog(id).definition(id);
     return { ...saved, workflowId: id, openCommand: `/workflows ${id}`, diagnostics: preflight(saved.workflow) };
   };
   const get = defineAgentTool({
@@ -221,6 +256,7 @@ export default function contribute(server: PluginServerContext) {
     async execute({ workflow, layout }) {
       await definitions();
       const saved = store.saveDefinition(arrangeWorkflow(workflow, !layout, layout), null);
+      if (saved.visibility === "shared") await backend?.flush();
       const result = describe(saved.id);
       return {
         text: `Saved workflow "${saved.title}". Review it in Paseo with ${result.openCommand}.`,
@@ -234,7 +270,10 @@ export default function contribute(server: PluginServerContext) {
     input: z.object({ workflow: draftWorkflowSchema, revision: z.string().regex(/^[a-f0-9]{64}$/), layout: workflowLayoutSchema.optional() }),
     async execute({ workflow, revision, layout }) {
       await definitions();
-      store.updateDefinition(arrangeWorkflow(workflow, !layout, layout), revision);
+      const catalog = store.catalog(workflow.id);
+      const current = catalog.definition(workflow.id).workflow;
+      catalog.updateDefinition(arrangeWorkflow({ ...workflow, visibility: current.visibility }, !layout, layout), revision);
+      if (current.visibility === "shared") await backend?.flush();
       return { structuredContent: describe(workflow.id) };
     },
   });
@@ -244,7 +283,8 @@ export default function contribute(server: PluginServerContext) {
     input: getWorkflowVersion.input.partial({ version: true }),
     async execute({ workflowId, version }) {
       await definitions();
-      return { structuredContent: version === undefined ? store.workflowVersions(workflowId) : store.workflowVersion(workflowId, version) };
+      const catalog = store.catalog(workflowId);
+      return { structuredContent: version === undefined ? catalog.workflowVersions(workflowId) : catalog.workflowVersion(workflowId, version) };
     },
   });
   const restore = defineAgentTool({
@@ -253,7 +293,8 @@ export default function contribute(server: PluginServerContext) {
     input: restoreWorkflowVersion.input,
     async execute({ workflowId, version, revision }) {
       await definitions();
-      store.restoreDefinition(workflowId, version, revision);
+      const restored = store.catalog(workflowId).restoreDefinition(workflowId, version, revision);
+      if (restored.visibility === "shared") await backend?.flush();
       return { structuredContent: describe(workflowId) };
     },
   });
@@ -265,7 +306,7 @@ export default function contribute(server: PluginServerContext) {
     async execute(input) {
       if (Boolean(input.workflow) === Boolean(input.workflowId)) throw new Error("Supply a draft or a saved workflow ID.");
       await definitions();
-      const saved = input.workflow ? undefined : store.definition(input.workflowId!).workflow;
+      const saved = input.workflow ? undefined : store.catalog(input.workflowId!).definition(input.workflowId!).workflow;
       const workflow = !input.layout && saved ? saved : arrangeWorkflow(input.workflow ?? saved!, !input.layout, input.layout);
       const diagnostics = preflight(workflow, input.simulation?.stepId);
       try {
@@ -295,6 +336,7 @@ export default function contribute(server: PluginServerContext) {
     name: "workflows_status", description: "Read the status and judgment history of this agent's latest workflow.",
     input: z.object({}),
     async execute(_, { agent }) {
+      await ready;
       const run = runner.get(agent.id);
       return run ? { structuredContent: summarize(run) } : { text: "This agent has no workflow run." };
     },
@@ -303,7 +345,8 @@ export default function contribute(server: PluginServerContext) {
     name: "workflows_pending",
     description: "List saved workflow runs on this Paseo host that are waiting for a human checkpoint answer or can retry a failed decision. Pass an agentId to look up that agent's pending run.",
     input: pendingRunsInput,
-    execute(input) {
+    async execute(input) {
+      await ready;
       return { structuredContent: { ...listPending(input), userAction: "Open Run workflow → Pending workflow actions in any chat on this host." } };
     },
   });
@@ -312,25 +355,44 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.open.before", async ({ request }) =>
       request.purpose === "interactive" && !request.background
         ? { ...request, tools: [...request.tools, list, get, create, update, versions, restore, preview, observe, status, pendingRuns] } : undefined),
-    server.addHook("agent.turn.before", async ({ agent, turnId }) => runner.turnStarted(agent.id, turnId)),
+    server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+      runner.turnStarted(agent.id, turnId);
+      await syncAgent(agent.id);
+    }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
       const port = agentPort(paseo, agent.id);
       if (agent.parentAgentId) {
         await runner.delegateEnded(agent.parentAgentId, agent.id, turnId, outcome.kind, port, agentPort(paseo, agent.parentAgentId));
+        await syncAgent(agent.parentAgentId);
       }
       await runner.turnEnded(agent.id, turnId, outcome.kind, port);
+      await syncAgent(agent.id);
     }),
     server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
       if (agent.parentAgentId) {
         await runner.delegateEnded(agent.parentAgentId, agent.id, null, "canceled",
           agentPort(paseo, agent.id), agentPort(paseo, agent.parentAgentId));
+        await syncAgent(agent.parentAgentId);
       }
       runner.agentUnavailable(agent.id);
+      await syncAgent(agent.id);
     }),
-    server.addHook("agent.archive.after", async ({ agent }) => runner.agentUnavailable(agent.id, true)),
+    server.addHook("agent.archive.after", async ({ agent }) => {
+      runner.agentUnavailable(agent.id, true);
+      await syncAgent(agent.id);
+    }),
   ];
   return () => {
     runner.close();
     remove.forEach((callback) => callback());
+    store.close();
+    store.drain().then(() => backend?.close()).catch((error: unknown) => console.error("[workflows] Could not close the Redis workflow store.", error));
   };
+}
+
+/** The Paseo daemon's server ID, so this host's runs stay apart from other hosts sharing the Redis prefix. */
+function hostId(home: string) {
+  const path = join(home, "server-id");
+  const id = existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+  return /^[\w.-]{1,128}$/.test(id) ? id : hostname();
 }

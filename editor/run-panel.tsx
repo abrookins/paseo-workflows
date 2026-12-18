@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { agentOptionLabel, isRunning, runSummarySchema, type RunAgent, type RunSummary } from "../shared/run";
+import { sharedRunInfoSchema, type SharedRunInfo, agentOptionLabel, isRunning, runSummarySchema, type RunAgent, type RunSummary } from "../shared/run";
 import { delegateStepId, stepTypes, waitsForTurnOnEntry, type InputValues, type Workflow } from "../shared/workflow";
 import { preflight } from "../shared/authoring";
 import { inputFields, readInputFields } from "../shared/inputs";
@@ -18,6 +18,9 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
   const [includeToolOutput, setIncludeToolOutput] = useState(false);
   const [objective, setObjective] = useState("");
   const [inputDraft, setInputDraft] = useState<Record<string, string>>({});
+  const shared = workflow.visibility === "shared" && saved;
+  const [confirmed, setConfirmed] = useState("");
+  const [runs, setRuns] = useState<SharedRunInfo[]>([]);
   const [result, setResult] = useState<RunSummary | null>(null);
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
@@ -29,6 +32,10 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
         const found = data.agents as RunAgent[];
         setAgents(found);
         setAgentId((previous) => found.some(({ id }) => id === previous) ? previous : found.length === 1 ? found[0].id : "");
+      }
+      if (data?.type === "run.shared.list") {
+        const parsed = sharedRunInfoSchema.array().safeParse(data.runs);
+        if (parsed.success) setRuns(parsed.data);
       }
       if (data?.type === "run.result" && data.agentId === agentId) {
         const value = runSummarySchema.nullable().safeParse(data.run);
@@ -45,6 +52,13 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
   }, [agentId]);
 
   useEffect(() => send({ type: "run.agents" }), []);
+  useEffect(() => {
+    if (!shared || working) return;
+    const poll = () => send({ type: "run.shared" });
+    poll();
+    const timer = window.setInterval(poll, 4000);
+    return () => window.clearInterval(timer);
+  }, [shared, working]);
   useEffect(() => {
     if (!agentId || working) return;
     const poll = () => send({ type: "run.get", agentId });
@@ -77,12 +91,44 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
       </div>
       <select aria-label="Agent" value={agentId} disabled={working} onChange={(event) => {
         setAgentId(event.target.value);
+        setConfirmed("");
         setResult(null);
         setError("");
       }}>
         <option value="">{agents ? (agents.length ? "Choose an agent…" : "No open agents") : "Loading agents…"}</option>
         {agents?.map((agent) => <option key={agent.id} value={agent.id}>{agentOptionLabel(agent)}</option>)}
       </select>
+      {shared && <>
+        <p className="help">Shared runs include inputs, outputs and history. Files stay on the original machine.</p>
+        {runs.length > 0 && <div className="section-head"><h3>Shared runs</h3></div>}
+        {runs.map((item) => {
+          const current = active?.id === item.runId && running;
+          return <div key={item.runId} className="route">
+            <strong>{item.step}</strong>
+            <p className="help">{item.agentTitle || item.agentId} · {new Date(item.updatedAt).toLocaleString()}</p>
+            <p className="help">{!item.available ? "In progress" : item.interrupted ? "Interrupted · Check for partial work before retrying." : item.status === "awaiting-input" ? "Waiting for a decision" : "Ready for handoff"}</p>
+            {item.available && !current && item.interrupted && <label className="switch">
+              <input type="checkbox" checked={confirmed === item.revision} disabled={working}
+                onChange={(event) => setConfirmed(event.target.checked ? item.revision : "")} />
+              I checked for partial work. Retry unfinished tasks.
+            </label>}
+            {item.available && !current && <button type="button" className="button small"
+              disabled={!chosen || chosen.running || working || running || (item.interrupted && confirmed !== item.revision)}
+              onClick={() => {
+                setConfirmed("");
+                setWorking(true);
+                setError("");
+                send({ type: "run.resume", runId: item.runId, revision: item.revision, agentId, confirmRetry: confirmed === item.revision });
+              }}>Resume on this agent</button>}
+          </div>;
+        })}
+      </>}
+      {shared && active?.workflowId === workflow.id && active.status === "waiting" && active.handoff &&
+        <label className="switch"><input type="checkbox" checked={active.handoff === "requested"} disabled={working} onChange={(event) => {
+          setWorking(true);
+          setError("");
+          send({ type: "run.handoff", agentId, runId: active.id, requested: event.target.checked });
+        }} /> Hand off after this step</label>}
       <label className="field">Start at<select value={stepId} onChange={(event) => setStepId(event.target.value)}>
         {workflow.steps.map((step) => <option key={step.id} value={step.id}>{step.title || stepTypes[step.kind].label}</option>)}
       </select></label>
@@ -115,7 +161,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
             setWorking(true);
             setError("");
             send({ type: "run.start", options: { workflowId: workflow.id, agentId, stepId, objective, silent: silent && !waitsForTurn, includeToolOutput, inputs } });
-          }}>{working ? "Starting…" : "Start workflow"}</button>}
+          }}>{working ? "Working…" : "Start workflow"}</button>}
     </div>
     {active && <div className="section">
       <div className="section-head"><h3>{active.title}</h3><span className={`run-status ${active.status}`}>{active.status}</span></div>
