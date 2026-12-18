@@ -76,6 +76,59 @@ Open **History** in the builder to see the graph used by a run. Step through its
 
 Open **Versions** to preview a past definition or restore it as a new version. A run uses the definition it started with.
 
+## Ask for approval in Slack
+
+Paseo records votes and decides when a Checkpoint can continue. Slack is currently the only notification channel. Each person gets a direct message with the question and **Approve** and **Decline** buttons. By default, the first answer decides the checkpoint. In this mode you can also answer in Paseo to close the Slack messages.
+
+Keep Paseo running on the machine that started the run. After restarting Paseo, open the run or **Pending workflow actions** before replying in Slack. A restart keeps recorded votes and retries missing deliveries.
+
+Check the recipients before running an imported workflow. Slack receives the workflow, step and agent names and the rendered question. Keep secrets out of those fields.
+
+### Connect Slack
+
+1. Create a Slack app at <https://api.slack.com/apps> with **From a manifest**, using the manifest below.
+2. Under **Basic Information**, create an **App-Level Token** with the `connections:write` scope.
+3. Select **Install to Workspace**, then copy the **Bot User OAuth Token** from **OAuth & Permissions**.
+4. On the daemon host, save both tokens in `~/.paseo/workflows/slack.env` and set the file permissions to `600`.
+
+   ```sh
+   SLACK_BOT_TOKEN=<bot token>
+   SLACK_APP_TOKEN=<app-level token>
+   ```
+
+   The same two values also work in the OpenAI `.env` file or in the daemon’s environment.
+5. Reload the plugin with `paseo plugin reload workflows`.
+
+```yaml
+display_information:
+  name: Paseo Workflows
+features:
+  app_home:
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: true
+  bot_user:
+    display_name: Paseo Workflows
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+      - users:read
+      - users:read.email
+settings:
+  interactivity:
+    is_enabled: true
+  socket_mode_enabled: true
+```
+
+### Choose who to ask
+
+Select a Checkpoint step and enter up to 10 distinct email addresses in **Ask in Slack**, separated by commas. Each email must belong to a member of the Slack workspace. A run notes in its history who it asked and any email it could not find.
+
+Turn on **Require everyone** to send requests together and continue on the **Approve** path only after each listed person approves in Slack. One decline takes the **Decline** path. Paseo shows approval progress and records each vote in the run history.
+
+A Checkpoint that collects extra fields sends the message without buttons. The approver answers in Paseo, so **Require everyone** is unavailable on that step.
+
 ## Share a workflow
 
 1. Open **Workflow settings** → **Import and export** and select **Export JSON**. Copy the selected definition. It includes the graph, prompts, schemas, and layout.
