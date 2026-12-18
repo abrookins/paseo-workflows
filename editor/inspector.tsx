@@ -1,5 +1,6 @@
-import { useState, type ReactNode } from "react";
-import { approverEmails, defaultConcurrency, defaultRetryMessage, editableKinds, fieldName, maxLoopItems, retryLimit, routes, stepTypes, type CheckpointStep, type ResultStep, type Step, type StepKind, type Workflow } from "../shared/workflow";
+import type { ReactNode } from "react";
+import { ApproversField } from "./approvers";
+import { defaultConcurrency, defaultRetryMessage, editableKinds, fieldName, maxLoopItems, retryLimit, routes, stepTypes, type CheckpointStep, type ResultStep, type Step, type StepKind, type Workflow } from "../shared/workflow";
 import { inputFields } from "../shared/inputs";
 import type { SchemaDraft } from "./edit-history";
 
@@ -245,25 +246,4 @@ function listSources(workflow: Workflow) {
 
 function readCount(raw: string) {
   return raw === "" ? null : Math.max(0, Math.min(100, Math.trunc(Number(raw))));
-}
-
-function ApproversField({ step, update }: { step: CheckpointStep; update: (step: Step, group?: HTMLElement) => void }) {
-  // Keep the typed text so a half-typed email or trailing comma is not erased while editing.
-  const [text, setText] = useState<string>();
-  return <>
-    <label className="field">Ask in Slack<input value={text ?? step.approvers?.join(", ") ?? ""} placeholder="ada@example.com, bob@example.com"
-      onBlur={() => setText(undefined)}
-      onChange={(event) => {
-        setText(event.target.value);
-        const approvers = approverEmails(event.target.value);
-        update({ ...step, approvers: approvers.length ? approvers : undefined,
-          requireEveryone: approvers.length ? step.requireEveryone : undefined }, event.currentTarget);
-      }} /></label>
-    <p className="help">Enter up to 10 different email addresses, separated by commas. Leave blank to approve in Paseo only.</p>
-    <label className="switch"><input type="checkbox" checked={step.requireEveryone ?? false}
-      disabled={!step.requireEveryone && (!step.approvers?.length || Boolean(step.inputSchema))}
-      onChange={(event) => update({ ...step, requireEveryone: event.target.checked || undefined }, event.currentTarget)} />
-      Require everyone</label>
-    {step.requireEveryone && <p className="help">Send all requests together. Everyone must approve in Slack. One decline is enough to take the Decline path.</p>}
-  </>;
 }

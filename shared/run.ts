@@ -32,7 +32,7 @@ const notificationProvider = z.enum(["slack"]);
 const approvalReceiptSchema = z.object({
   source: z.union([z.enum(["paseo-client", "simulation"]), notificationProvider]),
   approver: z.string().optional(),
-  approvedBy: z.array(z.string()).max(10).optional(),
+  approvedBy: z.array(z.string()).optional(),
   runId: z.string(),
   stepId: z.string(),
   checkpointId: z.string().uuid(),
@@ -79,8 +79,8 @@ export const runEventSchema = z.object({
   checkpoint: z.object({ choice: checkpointChoice, response: z.string(), receipt: approvalReceiptSchema.optional() }).optional(),
 });
 const approvalProgress = z.object({
-  required: z.array(z.string()).min(1).max(10),
-  approved: z.array(z.string()).max(10),
+  required: z.array(z.string()).min(1),
+  approved: z.array(z.string()),
 });
 const deliverySchema = z.object({
   approver: z.string(),

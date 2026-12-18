@@ -35,7 +35,8 @@ export interface ApprovalChannel {
   readonly provider: ApprovalDelivery["provider"];
   start(receive: (reply: ApprovalReply) => void): Promise<void>;
   close(): void;
-  notify(request: ApprovalRequest, recipients: string[], delivered: (approver: string, address: Address) => void): Promise<string[]>;
+  notify(request: ApprovalRequest, recipients: string[], delivered: (approver: string, address: Address) => void,
+    signal: AbortSignal): Promise<string[]>;
   update(request: ApprovalRequest | undefined, addresses: Address[], text: string): Promise<void>;
 }
 
@@ -43,6 +44,7 @@ type Answer = Target & Pick<ApprovalReply, "choice"> & { approver: string; sourc
 interface Pending {
   request: ApprovalRequest;
   deliveries: ApprovalDelivery[];
+  cancel: AbortController;
 }
 
 function outcome(receipt?: ApprovalReceipt) {
@@ -62,6 +64,7 @@ export class ApprovalService {
   private readonly answer: (answer: Answer) => Promise<unknown>;
   private readonly pending = new Map<string, Pending>();
   private queue: Promise<void> = Promise.resolve();
+  private replies: Promise<void> = Promise.resolve();
 
   constructor(store: RunStore, channel: ApprovalChannel, answer: (answer: Answer) => Promise<unknown>) {
     this.store = store;
@@ -70,13 +73,18 @@ export class ApprovalService {
   }
 
   start(runs: Iterable<StoredRun>) {
-    this.enqueue(() => this.channel.start((reply) => this.enqueue(() => this.respond(reply))));
+    // A reply can resolve the checkpoint while later delivery batches are still waiting on Slack.
+    this.enqueue(() => this.channel.start((reply) => {
+      this.replies = this.replies.then(() => this.respond(reply))
+        .catch((error) => console.error("[workflows] Approval reply failed", error));
+    }));
     for (const run of runs) {
       if (run.checkpoint) this.observe(run, true);
     }
   }
 
   close() {
+    for (const item of this.pending.values()) item.cancel.abort();
     this.channel.close();
   }
 
@@ -97,11 +105,12 @@ export class ApprovalService {
   }
 
   async idle() {
-    let last;
-    while (last !== this.queue) {
-      last = this.queue;
-      await last;
-    }
+    let deliveries, replies;
+    do {
+      deliveries = this.queue;
+      replies = this.replies;
+      await Promise.all([deliveries, replies]);
+    } while (deliveries !== this.queue || replies !== this.replies);
   }
 
   private observe(run: StoredRun, restoring = false) {
@@ -111,6 +120,7 @@ export class ApprovalService {
       const id = previous.request.target.checkpointId;
       if (id === checkpoint?.id) return;
       this.pending.delete(run.agentId);
+      previous.cancel.abort();
       const receipt = Object.values(run.approvalReceipts).find((entry) => entry.checkpointId === id);
       this.enqueue(() => this.channel.update(previous.request, previous.deliveries.map((d) => d.address), outcome(receipt)));
     }
@@ -125,11 +135,12 @@ export class ApprovalService {
       requireEveryone: Boolean(step.requireEveryone), collectsInputs: Boolean(step.inputSchema),
     };
     const deliveries = checkpoint.deliveries?.filter((d) => d.provider === this.channel.provider) ?? [];
-    this.pending.set(run.agentId, { request, deliveries });
+    const cancel = new AbortController();
+    this.pending.set(run.agentId, { request, deliveries, cancel });
     // Older first-response checkpoints sent messages without saving addresses. Their buttons still work.
     if (restoring && !checkpoint.deliveries && !checkpoint.approval) return;
-    const recipients = step.approvers.filter((email) => !deliveries.some((d) => d.approver === email)
-      && !checkpoint.approval?.approved.includes(email));
+    const contacted = new Set([...deliveries.map((d) => d.approver), ...(checkpoint.approval?.approved ?? [])]);
+    const recipients = step.approvers.filter((email) => !contacted.has(email));
     if (!recipients.length) return;
     this.enqueue(async () => {
       if (!this.current(request.target)) return;
@@ -140,7 +151,7 @@ export class ApprovalService {
         if (!current?.checkpoint) return;
         (current.checkpoint.deliveries ??= []).push(delivery);
         this.store.put(current);
-      });
+      }, cancel.signal);
       const current = this.current(request.target);
       if (!current || !notes.length) return;
       for (const text of notes) {

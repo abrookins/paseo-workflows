@@ -1,4 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
+import { setTimeout as wait } from "node:timers/promises";
+import type { DirectoryInput } from "../shared/people.ts";
+import { SlackDirectory } from "./slack-directory.ts";
 import { parseEnv } from "node:util";
 import { z } from "zod";
 import { approvalTarget, type ApprovalChannel, type ApprovalReply, type ApprovalRequest } from "./approvals.ts";
@@ -33,6 +36,7 @@ const clip = (text: string, max: number) => text.length > max ? `${text.slice(0,
 const plain = (text: string, max: number) => ({ type: "plain_text", text: clip(text, max), emoji: false });
 const section = (text: string) => ({ type: "section", text: plain(text, 2900) });
 const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
+const batchSize = 5;
 
 function blocksFor(request: ApprovalRequest) {
   return [{ type: "header", text: plain(`${request.title}: approval needed`, 150) }, section(request.question)];
@@ -72,9 +76,19 @@ export class SlackChannel implements ApprovalChannel {
   private retry: ReturnType<typeof setTimeout> | undefined;
   private delay = 1000;
   private closed = false;
+  private readonly shutdown = new AbortController();
+  private readonly retryAt = new Map<string, number>();
+  private readonly directory = new SlackDirectory((token, cursor) =>
+    this.call(token, "users.list", { limit: "200", ...(cursor ? { cursor } : {}) }));
 
   constructor(options: Options) {
     this.options = options;
+  }
+
+  async search(input: DirectoryInput) {
+    const tokens = await this.options.tokens();
+    if (!tokens) throw new Error("Slack is not configured.");
+    return this.directory.search(tokens.bot, input);
   }
 
   async start(receive: (reply: ApprovalReply) => void) {
@@ -95,13 +109,15 @@ export class SlackChannel implements ApprovalChannel {
 
   close() {
     this.closed = true;
+    this.shutdown.abort();
     this.onReply = undefined;
     clearTimeout(this.retry);
     this.socket?.close();
     this.socket = null;
   }
 
-  async notify(request: ApprovalRequest, recipients: string[], delivered: (email: string, address: Record<string, string>) => void) {
+  async notify(request: ApprovalRequest, recipients: string[], delivered: (email: string, address: Record<string, string>) => void,
+    signal: AbortSignal) {
     try {
       const tokens = await this.options.tokens();
       if (!tokens) return ["Slack approvals are off. Add SLACK_BOT_TOKEN and SLACK_APP_TOKEN to the Workflows env file."];
@@ -119,29 +135,34 @@ export class SlackChannel implements ApprovalChannel {
           ],
         },
       ];
-      const deliveries = await Promise.allSettled(recipients.map(async (email) => {
-        const user = await this.user(tokens, email);
+      const send = async (email: string) => {
+        const user = await this.user(tokens, email, signal);
         if (!user) return false;
         const posted = await this.call(tokens.bot, "chat.postMessage", {
           channel: user, text: clip(`${request.title} is waiting for your approval: ${question}`, 300), blocks: JSON.stringify(blocks),
-        });
+        }, undefined, signal);
         delivered(email, addressSchema.parse(posted));
         return true;
-      }));
-      const sent: string[] = [];
-      const missing: string[] = [];
-      const failed: string[] = [];
-      deliveries.forEach((result, index) => {
-        const email = recipients[index];
-        if (result.status === "rejected") failed.push(`${email} (${reason(result.reason)})`);
-        else if (result.value) sent.push(email);
-        else missing.push(email);
-      });
-      const notes = [
-        sent.length ? `Asked ${sent.join(", ")} in Slack.` : "",
-        missing.length ? `No Slack account for ${missing.join(", ")}.` : "",
-      ].filter(Boolean).join(" ");
-      return [notes, failed.length ? `Could not send the Slack approval to ${failed.join(", ")}.` : ""].filter(Boolean);
+      };
+      const notes: string[] = [];
+      for (let i = 0; i < recipients.length && !signal.aborted && !this.closed; i += batchSize) {
+        const batch = recipients.slice(i, i + batchSize);
+        const results = await Promise.allSettled(batch.map(send));
+        const sent: string[] = [];
+        const missing: string[] = [];
+        results.forEach((result, index) => {
+          const email = batch[index];
+          if (result.status === "rejected") notes.push(`Could not send the Slack approval to ${email} (${reason(result.reason)}).`);
+          else if (result.value) sent.push(email);
+          else missing.push(email);
+        });
+        const summary = [
+          sent.length ? `Asked ${sent.join(", ")} in Slack.` : "",
+          missing.length ? `No Slack account for ${missing.join(", ")}.` : "",
+        ].filter(Boolean).join(" ");
+        if (summary) notes.push(summary);
+      }
+      return notes;
     } catch (error) {
       return [`Slack could not be reached: ${reason(error)}`];
     }
@@ -179,17 +200,20 @@ export class SlackChannel implements ApprovalChannel {
     const tokens = await this.options.tokens();
     if (!tokens) return;
     const blocks = [...(request ? blocksFor(request) : []), section(text)];
-    await Promise.all(addresses.map(async (address) => {
+    const update = async (address: Record<string, string>) => {
       const { channel, ts } = addressSchema.parse(address);
       await this.call(tokens.bot, "chat.update", {
         channel, ts, text, blocks: JSON.stringify(blocks),
       }).catch((error) => console.error(`[workflows] Slack: ${reason(error)}`));
-    }));
+    };
+    for (let i = 0; i < addresses.length && !this.closed; i += batchSize) {
+      await Promise.all(addresses.slice(i, i + batchSize).map(update));
+    }
   }
 
-  private async user(tokens: SlackTokens, email: string) {
+  private async user(tokens: SlackTokens, email: string, signal?: AbortSignal) {
     // An email may have changed owners while the request was waiting.
-    const found = await this.call(tokens.bot, "users.lookupByEmail", { email }, "users_not_found");
+    const found = await this.call(tokens.bot, "users.lookupByEmail", { email }, "users_not_found", signal);
     const id = z.object({ user: z.object({ id: z.string() }) }).safeParse(found);
     if (!id.success) return null;
     return id.data.user.id;
@@ -235,19 +259,41 @@ export class SlackChannel implements ApprovalChannel {
     if (click?.success) this.clicked(click.data);
   }
 
-  private async call(token: string, method: string, args: Record<string, string> = {}, allowed?: string) {
+  private async call(token: string, method: string, args: Record<string, string> = {}, allowed?: string,
+    cancel?: AbortSignal): Promise<Record<string, unknown>> {
+    const signal = cancel ?? this.shutdown.signal;
+    // Slack throttles each method separately. Retry only explicit rate limits, never an ambiguous send.
+    for (let attempt = 0; ; attempt++) {
+      while ((this.retryAt.get(method) ?? 0) > Date.now()) {
+        await wait(this.retryAt.get(method)! - Date.now(), undefined, { signal });
+      }
+      if (signal.aborted || this.closed) throw new Error("Slack request cancelled.");
+      const response = await this.post(token, method, args);
+      if (response.status === 429) {
+        const seconds = Number(response.headers.get("Retry-After") ?? 1);
+        const next = Date.now() + (Number.isFinite(seconds) && seconds >= 0 ? seconds : 1) * 1000;
+        this.retryAt.set(method, Math.max(next, this.retryAt.get(method) ?? 0));
+        await response.body?.cancel();
+        if (attempt < 3) continue;
+        throw new Error(`Slack ${method} is rate limited. Try again later.`);
+      }
+      const body = z.object({ ok: z.boolean(), error: z.string().optional() }).loose()
+        .safeParse(await response.json().catch(() => undefined));
+      if (!body.success) throw new Error(`Slack ${method} returned HTTP ${response.status}.`);
+      if (!body.data.ok && body.data.error !== allowed) throw new Error(`Slack ${method} failed: ${body.data.error ?? "unknown error"}.`);
+      return body.data;
+    }
+  }
+
+  private async post(token: string, method: string, args: Record<string, string>) {
     const request = this.options.request ?? fetch;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15000);
-    const response = await request(`${this.options.api ?? "https://slack.com/api"}/${method}`, {
+    return request(`${this.options.api ?? "https://slack.com/api"}/${method}`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams(args).toString(), redirect: "error", signal: controller.signal,
+      body: new URLSearchParams(args).toString(), redirect: "error",
+      signal: controller.signal,
     }).catch(() => { throw new Error(`Slack ${method} request did not complete.`); }).finally(() => clearTimeout(timer));
-    const body = z.object({ ok: z.boolean(), error: z.string().optional() }).loose()
-      .safeParse(await response.json().catch(() => undefined));
-    if (!body.success) throw new Error(`Slack ${method} returned HTTP ${response.status}.`);
-    if (!body.data.ok && body.data.error !== allowed) throw new Error(`Slack ${method} failed: ${body.data.error ?? "unknown error"}.`);
-    return body.data as Record<string, unknown>;
   }
 }

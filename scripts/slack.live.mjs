@@ -28,6 +28,10 @@ async function fakeSlack() {
     const args = Object.fromEntries(new URLSearchParams(body));
     calls.push({ method, args });
     const reply = method === "apps.connections.open" ? { ok: true, url: `ws://127.0.0.1:${server.address().port}/socket` }
+      : method === "users.list" ? { ok: true, members: [
+        { id: "U-ADA", profile: { display_name: "Ada Example", email: "ada@example.com", image_48: "https://avatars.slack-edge.com/ada.png" } },
+        { id: "U-BOB", profile: { display_name: "Bob Example", email: "bob@example.com" } },
+      ] }
       : method === "users.lookupByEmail" ? { ok: true, user: { id: args.email === "ada@example.com" ? "U-ADA" : "U-BOB" } }
       : method === "chat.postMessage" ? { ok: true, channel: args.channel.replace("U-", "D-"), ts: "1" } : { ok: true };
     response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(reply));
@@ -59,7 +63,7 @@ test("a real Paseo daemon waits for both Slack approvals before continuing", { t
     steps: [
       { kind: "start", id: "start", title: "Start", next: "approve" },
       { kind: "checkpoint", id: "approve", title: "Approve release", approved: "end", declined: "end",
-        message: "Release version 1.2?", approvers: ["ada@example.com", "bob@example.com"], requireEveryone: true },
+        message: "Release version 1.2?" },
       { kind: "end", id: "end", title: "End" },
     ],
   });
@@ -98,6 +102,24 @@ test("a real Paseo daemon waits for both Slack approvals before continuing", { t
   const page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
   await page.goto(`http://${host}`);
   await page.getByTestId("plugin-execution-approval-allow").click();
+  await page.route("https://avatars.slack-edge.com/ada.png", (route) => route.fulfill({
+    contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><circle r="48" fill="teal"/></svg>',
+  }));
+  await page.getByRole("button", { name: "Workflows", exact: true }).click();
+  await page.getByRole("button", { name: "Release", exact: true }).click();
+  const frame = page.frameLocator("[data-testid=workflows-builder-release]");
+  await frame.getByTestId("rf__node-approve").locator(".step-card").click();
+  const search = frame.getByRole("combobox", { name: "Ask in Slack" });
+  await search.fill("Ada");
+  const ada = frame.getByRole("option", { name: /Ada Example/ });
+  await ada.locator("img").evaluate((image) => image.decode());
+  await ada.click();
+  await search.fill("Bob");
+  await frame.getByRole("option", { name: /Bob Example/ }).click();
+  await frame.getByRole("checkbox", { name: /Require everyone/ }).check();
+  await frame.getByRole("button", { name: "Save workflow", exact: true }).click();
+  await frame.getByText("Saved", { exact: true }).waitFor();
+  assert.equal(slack.calls.filter(({ method }) => method === "users.list").length, 1);
   const session = new URL(`/h/${serverId}/workspace/${workspace.workspaceId}`, `http://${host}`);
   session.searchParams.set("open", `agent:${agent.agentId}`);
   await page.goto(session.href);

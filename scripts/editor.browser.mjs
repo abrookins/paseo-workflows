@@ -844,6 +844,17 @@ test("sets the people a checkpoint asks in Slack", { timeout: 15000 }, async (t)
     <script>
       window.addEventListener("message", ({ data, source }) => {
         if (data.type === "workflow.ready") source.postMessage({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} }, "*");
+        if (data.type === "approvers.search") {
+          const people = [
+            { name: "Ada Example", email: "ada@example.com", avatar: "https://avatars.slack-edge.com/ada.png" },
+            { name: "Bob Example", email: "bob@example.com" },
+          ];
+          const chosen = (person) => data.selected.includes(person.email);
+          source.postMessage({ type: "approvers.result", requestId: data.requestId,
+            error: data.query === "offline",
+            result: { matches: people.filter(p => !chosen(p) && p.name.toLowerCase().includes(data.query)),
+              selected: people.filter(chosen), more: false } }, "*");
+        }
         if (data.type === "workflow.save") {
           window.saved = data.workflow;
           source.postMessage({ type: "workflow.saved", ok: true }, "*");
@@ -857,20 +868,36 @@ test("sets the people a checkpoint asks in Slack", { timeout: 15000 }, async (t)
   await page.goto("https://workflow.test/");
   const frame = page.frameLocator("#builder");
   await frame.getByTestId("rf__node-consent").locator(".step-card").click();
-  const approvers = frame.getByRole("textbox", { name: "Ask in Slack" });
+  await page.route("https://avatars.slack-edge.com/**", (route) => route.abort());
+  const search = frame.getByRole("combobox", { name: "Ask in Slack" });
+  await search.fill("ada");
+  const suggestion = frame.getByRole("option", { name: /Ada Example/ });
+  await suggestion.waitFor({ timeout: 2500 });
+  await suggestion.locator("span.person-avatar").waitFor();
+  assert.equal(await suggestion.locator("span.person-avatar").innerText(), "A");
+  await search.press("ArrowDown");
+  await search.press("Enter");
+  await frame.getByRole("button", { name: "Remove ada@example.com" }).waitFor();
+  await search.fill("bob");
+  await frame.getByRole("option", { name: /Bob Example/ }).click();
+  await frame.getByRole("button", { name: "Remove ada@example.com" }).click();
+  await search.fill("offline");
+  await frame.getByText(/People search is unavailable/).waitFor();
+  await frame.getByText("Enter emails manually", { exact: true }).click();
+  const approvers = frame.getByRole("textbox", { name: "Approver emails" });
+  assert.equal(await approvers.inputValue(), "bob@example.com");
   await approvers.fill("ada@example.com, not-an-email, bob@example.com,");
   assert.equal(await approvers.inputValue(), "ada@example.com, not-an-email, bob@example.com,");
   await frame.getByRole("checkbox", { name: "Require everyone" }).check();
   await frame.getByRole("button", { name: "Save workflow" }).click();
   await frame.getByRole("alert").filter({ hasText: /valid email/i }).first().waitFor({ timeout: 1500 });
   assert.equal(await page.evaluate(() => window.saved), undefined);
-  await approvers.fill(Array.from({ length: 11 }, (_, i) => `person${i}@example.com`).join(", "));
+  await approvers.fill(Array.from({ length: 11 }, (_, i) => "person" + i + "@example.com").join(", "));
   await frame.getByRole("button", { name: "Save workflow" }).click();
-  await frame.getByRole("alert").filter({ hasText: /10 approvers/i }).first().waitFor();
-  assert.equal(await page.evaluate(() => window.saved), undefined);
+  await page.waitForFunction(() => window.saved?.steps.find(({ id }) => id === "consent").approvers.length === 11);
   await approvers.fill("ada@example.com, bob@example.com,");
   await frame.getByRole("button", { name: "Save workflow" }).click();
-  await page.waitForFunction(() => window.saved);
+  await page.waitForFunction(() => window.saved?.steps.find(({ id }) => id === "consent").approvers.length === 2);
   assert.deepEqual(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "consent").approvers),
     ["ada@example.com", "bob@example.com"]);
   assert.equal(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "consent").requireEveryone), true);

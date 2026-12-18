@@ -123,9 +123,13 @@ settings:
 
 ### Choose who to ask
 
-Select a Checkpoint step and enter up to 10 distinct email addresses in **Ask in Slack**, separated by commas. Each email must belong to a member of the Slack workspace. A run notes in its history who it asked and any email it could not find.
+Select a Checkpoint and search **Ask in Slack** by name, handle or email. Select a person to add them. Use **Enter emails manually** to paste a comma-separated list or edit addresses if search is unavailable. Leave the list empty to keep the checkpoint in Paseo.
 
-Turn on **Require everyone** to send requests together and continue on the **Approve** path only after each listed person approves in Slack. One decline takes the **Decline** path. Paseo shows approval progress and records each vote in the run history.
+The picker shows active members whose email is visible to the Slack app. It displays profile photos from Slack or Gravatar when available and uses initials otherwise. Paseo caches directory results in memory for five minutes. Workflows save only the email addresses. Slack checks each address again for delivery and when someone answers.
+
+There is no fixed approver count. Requests go out in batches of five without waiting for votes between batches. If Slack rate-limits a request, Paseo waits for Slack’s retry interval and retries up to three times. Check the run history for missing accounts and delivery failures.
+
+Turn on **Require everyone** to continue on the **Approve** path only after each listed person approves in Slack. One decline takes the **Decline** path. Paseo shows approval progress and records each vote in the run history.
 
 A Checkpoint that collects extra fields sends the message without buttons. The approver answers in Paseo, so **Require everyone** is unavailable on that step.
 

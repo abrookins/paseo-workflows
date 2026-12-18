@@ -45,7 +45,7 @@ const variants = [
   }),
   node.extend({
     kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next, inputSchema: inputSchema.optional(),
-    approvers: z.array(approverEmail).max(10).optional(), requireEveryone: z.boolean().optional(),
+    approvers: z.array(approverEmail).optional(), requireEveryone: z.boolean().optional(),
   }),
   node.extend({
     kind: z.literal("foreach"), items: z.string().max(120), each: next, next,
@@ -148,7 +148,6 @@ export function approverEmails(text: string) {
 
 export function approvalError(step: CheckpointStep) {
   const emails = step.approvers ?? [];
-  if (emails.length > 10) return "Choose up to 10 approvers.";
   if (emails.some((email) => !approverEmail.safeParse(email).success)) return "Enter a valid email address for each approver.";
   if (new Set(emails.map((email) => email.toLowerCase())).size !== emails.length) return "Enter each approver only once.";
   if (step.requireEveryone && !emails.length) return "List at least one approver to require everyone.";

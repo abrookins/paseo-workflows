@@ -473,3 +473,120 @@ test("Slack asks to reconnect and the connection is replaced", async (t) => {
   assert.equal(api.sockets.length, 2);
   assert.equal(api.sockets[0].closed, true);
 });
+
+test("people search follows Slack cursors, skips bots and missing emails, and caches across queries", async (t) => {
+  const cursors = [];
+  const person = { name: "ada", real_name: "Ada Example", profile: {
+    email: "ada@example.com", display_name: "Ada E", image_48: "https://avatars.slack-edge.com/ada.png",
+  } };
+  const channel = new SlackChannel({ tokens: () => tokens, request: async (url, init) => {
+    assert.match(url, /users.list$/);
+    const args = new URLSearchParams(init.body);
+    cursors.push(args.get("cursor"));
+    return Response.json(args.has("cursor") ? { ok: true, members: [person, { name: "bob", real_name: "Bob Example",
+      profile: { display_name: "Bob", email: "bob@example.com", image_48: "https://other.example.com/a" } }] } :
+      { ok: true, members: [{ ...person, is_bot: true }, { ...person, deleted: true }, { name: "no-email" },
+        { ...person, is_app_user: true }, { ...person, id: "USLACKBOT" }], response_metadata: { next_cursor: "page2" } });
+  } });
+  t.after(() => channel.close());
+  const [a, b] = await Promise.all([channel.search({ query: "EXAMPLE", selected: ["BOB@example.com"] }),
+    channel.search({ query: "bob", selected: [] })]);
+  assert.deepEqual(cursors, [null, "page2"]);
+  assert.deepEqual(a.matches, [{ name: "Ada E", email: "ada@example.com", avatar: person.profile.image_48 }]);
+  assert.equal(a.selected[0].name, "Bob");
+  assert.equal(b.matches[0].avatar, undefined);
+  assert.equal((await channel.search({ query: "Ada Example", selected: [] })).matches.length, 1);
+  assert.equal(cursors.length, 2);
+});
+
+test("a large unanimous checkpoint restores 11 votes and waits for the final person", async (t) => {
+  const approvers = Array.from({ length: 12 }, (_, i) => `person${i}@example.com`);
+  const users = Object.fromEntries(approvers.map((email, i) => [email, `U${i}`]));
+  let active = 0;
+  let peak = 0;
+  const { start, approvals, api, runner, connect, store } = fixture(t, {
+    workflow: release({ approvers, requireEveryone: true }), users,
+    beforePost: async () => {
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setImmediate(resolve));
+      active--;
+    },
+  });
+  await start();
+  await approvals.idle();
+  const messages = api.named("chat.postMessage");
+  assert.equal(messages.length, 12);
+  assert.ok(peak > 1 && peak < 12);
+  for (const message of messages.slice(0, -1)) api.click(message, "workflows_approve", message.args.channel);
+  await approvals.idle();
+  assert.equal(store.get(agentId).status, "awaiting-input");
+  assert.equal(runSummarySchema.parse(store.get(agentId)).checkpoint.approval.approved.length, 11);
+  runner.close();
+  approvals.close();
+  const fresh = connect();
+  await fresh.approvals.idle();
+  assert.equal(api.named("chat.postMessage").length, 12);
+  api.click(messages.at(-1), "workflows_approve", messages.at(-1).args.channel);
+  await fresh.approvals.idle();
+  assert.equal(store.get(agentId).status, "completed");
+  assert.deepEqual(store.get(agentId).approvalReceipts.approve.approvedBy.sort(), [...approvers].sort());
+});
+
+test("search can recover from a directory outage and find members beyond the suggestion page", async (t) => {
+  const members = Array.from({ length: 32 }, (_, i) => ({ name: `member${i}`, profile: {
+    email: `person${i}@example.com`, image_48: "https://secure.gravatar.com/avatar/abc?s=48&d=https://other.example.com",
+  } }));
+  let attempts = 0;
+  const channel = new SlackChannel({
+    tokens: () => tokens,
+    request: async () => Response.json(++attempts === 1 ? { ok: false, error: "missing_scope" } : { ok: true, members }),
+  });
+  t.after(() => channel.close());
+  await assert.rejects(channel.search({ query: "member", selected: [] }), /missing_scope/);
+  const first = await channel.search({ query: "member", selected: [] });
+  assert.equal(first.more, true);
+  const next = await channel.search({ query: "@member", selected: first.matches.map(({ email }) => email) });
+  assert.equal(next.selected.length + next.matches.length, members.length);
+  assert.equal(next.more, false);
+  assert.equal(next.matches[0].avatar, "https://secure.gravatar.com/avatar/abc?s=48&d=404");
+  assert.equal(attempts, 2);
+});
+
+test("a rate-limited Slack delivery retries without reposting successful requests", async (t) => {
+  const api = fakeSlack();
+  let attempts = 0;
+  const channel = new SlackChannel({ tokens: () => tokens, socket: api.socket, request: async (url, init) => {
+    if (url.endsWith("chat.postMessage") && new URLSearchParams(init.body).get("channel") === "U-BOB" && ++attempts === 1) {
+      return new Response("", { status: 429, headers: { "Retry-After": "0" } });
+    }
+    return api.request(url, init);
+  } });
+  const { start, approvals, store } = fixture(t, { channel });
+  await start();
+  await approvals.idle();
+  assert.equal(attempts, 2);
+  assert.equal(api.named("chat.postMessage").length, 2);
+  assert.equal(store.get(agentId).checkpoint.deliveries.length, 2);
+});
+
+test("a first answer can close a large checkpoint during a Slack rate limit", { timeout: 3000 }, async (t) => {
+  const approvers = Array.from({ length: 14 }, (_, i) => `person${i}@example.com`);
+  const api = fakeSlack(Object.fromEntries(approvers.map((email, i) => [email, `U${i}`])));
+  const limited = Promise.withResolvers();
+  const channel = new SlackChannel({ tokens: () => tokens, socket: api.socket, request: async (url, init) => {
+    if (url.endsWith("chat.postMessage") && new URLSearchParams(init.body).get("channel") === "U4") {
+      limited.resolve();
+      return new Response("", { status: 429, headers: { "Retry-After": "60" } });
+    }
+    return api.request(url, init);
+  } });
+  const { start, approvals, store } = fixture(t, { workflow: release({ approvers }), channel });
+  await start();
+  await limited.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  api.click(api.named("chat.postMessage")[0], "workflows_approve", "U0");
+  await approvals.idle();
+  assert.equal(store.get(agentId).status, "completed");
+  assert.equal(api.named("chat.postMessage").length, 4);
+  assert.equal(api.named("chat.update").length, 4);
+});

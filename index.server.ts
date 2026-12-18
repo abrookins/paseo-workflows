@@ -2,7 +2,7 @@ import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listPendingRuns, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listPendingRuns, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, searchApprovers, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
 import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring";
 import { canRetryDecision, pendingRunAction, pendingRunsInput, runOptionsSchema, runSummarySchema, type ApprovalReceipt, type RunOptions } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
@@ -163,6 +163,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   server.handle(verifyCredentials, ({ envFile }) => verifyOpenAIFile(envFile));
+  server.handle(searchApprovers, (input) => slack.search(input));
   server.handle(listWorkflows, definitions);
   server.handle(saveWorkflow, async ({ workflow, previous }) => {
     await definitions();

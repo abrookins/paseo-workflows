@@ -32,7 +32,8 @@ export function evaluateVote(step: CheckpointStep, checkpoint: Checkpoint, vote:
   if (choice === "declined") return { status: "resolved", approvedBy: progress.approved } as const;
 
   const approvedBy = [...progress.approved, approver];
-  if (progress.required.every((email) => approvedBy.includes(email))) {
+  const votes = new Set(approvedBy);
+  if (progress.required.every((email) => votes.has(email))) {
     return { status: "resolved", approvedBy } as const;
   }
   return { status: "pending", approvedBy, required: progress.required } as const;
