@@ -92,7 +92,8 @@ function fixture(t, { workflow = release(), configured = tokens, users, beforePo
     const notifications = channel ?? new SlackChannel({ tokens: () => configured, request: api.request, socket: api.socket });
     const approvals = new ApprovalService(store, notifications, ({ source, approver, ...reply }) =>
       runner.answerCheckpoint({ ...reply, response: "" }, agent, source, approver));
-    const runner = new Runner(approvals.watch(), { async decide() { return { outcomeId: "pass" }; }, async corrections() { return ""; } });
+    const runner = new Runner(store, { async decide() { return { outcomeId: "pass" }; }, async corrections() { return ""; } });
+    runner.onSaved = (run) => approvals.observe(run);
     approvals.start(store.currentRuns());
     t.after(() => { runner.close(); approvals.close(); });
     return { runner, approvals };

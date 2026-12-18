@@ -26,6 +26,7 @@ type RunStore = Pick<Store, "get" | "put" | "archive">;
 const maxLoopIterations = 500;
 
 export class Runner {
+  onSaved?: (run: StoredRun) => void;
   private readonly shutdown = new AbortController();
   private readonly underway = new Map<string, AbortController>();
   private readonly store: RunStore;
@@ -110,7 +111,7 @@ export class Runner {
       : `${approver} ${verb} the checkpoint in ${providerNames[source]}.`;
     if (vote.status === "pending") {
       checkpoint.approval = { required: vote.required, approved: vote.approvedBy };
-      this.save(run, `${message} ${vote.approvedBy.length} of ${vote.required.length} approved.`, event);
+      await this.save(run, `${message} ${vote.approvedBy.length} of ${vote.required.length} approved.`, event);
       return run;
     }
 
@@ -660,7 +661,19 @@ export class Runner {
       stepId: run.stepId, turnId: run.turnId ?? undefined, messageId: run.messageId ?? undefined,
       ...details,
     });
-    this.store.put(run);
+    return this.afterSave(run, this.store.put(run));
+  }
+
+  /** Observe a committed snapshot without replacing the runner's storage interface. */
+  private afterSave(run: StoredRun, write: void | Promise<void>) {
+    if (!write) {
+      this.onSaved?.(run);
+      return;
+    }
+    const snapshot = structuredClone(run);
+    void write.then(() => this.onSaved?.(snapshot)).catch((error) =>
+      console.error("[workflows] Could not observe a saved transition.", error));
+    return write;
   }
 }
 

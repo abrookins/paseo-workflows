@@ -80,8 +80,7 @@ export default function contribute(server: PluginServerContext) {
   const legacy = server.registerSettings(workflowSettings);
   const credentials = server.registerSettings(credentialSettings);
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
-  const stateDir = process.env.WORKFLOWS_STATE_DIR || join(home, "workflows");
-  const store = new Store(stateDir);
+  const store = new Store(process.env.WORKFLOWS_STATE_DIR || join(home, "workflows"));
   store.restore();
   const judge = openai(loadCredentials);
   // Notification replies arrive outside the Paseo request that started the run.
@@ -91,7 +90,7 @@ export default function contribute(server: PluginServerContext) {
     async tokens() {
       const state = await credentials.read();
       return slackTokens([
-        process.env.WORKFLOWS_OPENAI_ENV_FILE, state.status === "ready" ? state.values.envFile : undefined, join(stateDir, "slack.env"),
+        process.env.WORKFLOWS_OPENAI_ENV_FILE, state.status === "ready" ? state.values.envFile : undefined, join(process.env.WORKFLOWS_STATE_DIR || join(home, "workflows"), "slack.env"),
       ]);
     },
   });
@@ -99,7 +98,8 @@ export default function contribute(server: PluginServerContext) {
     if (!latestPaseo) throw new Error("Open Paseo on the machine running this workflow, then answer again.");
     await answer({ ...reply, response: "" }, latestPaseo, source, approver);
   });
-  const runner = new Runner(approvals.watch(), judge);
+  const runner = new Runner(store, judge);
+  runner.onSaved = (run) => approvals.observe(run);
   approvals.start(store.currentRuns());
   let seeded: Promise<unknown> | undefined;
 

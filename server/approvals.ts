@@ -8,7 +8,7 @@ import type { z } from "zod";
 export const approvalTarget = checkpointReplySchema.pick({ agentId: true, runId: true, checkpointId: true });
 type Target = z.output<typeof approvalTarget>;
 type Address = ApprovalDelivery["address"];
-type RunStore = Pick<Store, "get" | "put" | "archive">;
+type RunStore = Pick<Store, "get" | "put">;
 
 /** The information a notification channel needs to present a request. */
 export interface ApprovalRequest {
@@ -88,18 +88,6 @@ export class ApprovalService {
     this.channel.close();
   }
 
-  /** Every committed checkpoint transition opens or closes its notifications. */
-  watch(): RunStore {
-    return {
-      get: (agentId) => this.store.get(agentId),
-      put: (run) => {
-        this.store.put(run);
-        this.observe(run);
-      },
-      archive: (run) => this.store.archive(run),
-    };
-  }
-
   private enqueue(task: () => Promise<void>) {
     this.queue = this.queue.then(task).catch((error) => console.error("[workflows] Approval notification failed", error));
   }
@@ -113,7 +101,7 @@ export class ApprovalService {
     } while (deliveries !== this.queue || replies !== this.replies);
   }
 
-  private observe(run: StoredRun, restoring = false) {
+  observe(run: StoredRun, restoring = false) {
     const checkpoint = run.status === "awaiting-input" ? run.checkpoint : null;
     const previous = this.pending.get(run.agentId);
     if (previous) {
