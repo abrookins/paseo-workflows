@@ -11,7 +11,7 @@ import { requestHandoff, listSharedRuns, resumeRun } from "../shared/contracts";
 import { editorHtml } from "./editor.generated";
 import { avatarOrigins } from "../shared/people";
 
-export const builderParams = z.object({ workflowId: z.string().optional(), agentId: z.string().optional() });
+export const builderParams = z.object({ workflowId: z.string().optional(), agentId: z.string().optional(), runId: z.string().optional() });
 const incoming = z.discriminatedUnion("type", [
   z.object({ type: z.literal("workflow.ready") }),
   z.object({ type: z.literal("workflow.modified"), modified: z.boolean() }),
@@ -52,13 +52,13 @@ export function Builder({ host, theme, navigation, params, workspaceId, tab }: P
       <Text style={{ color: theme.colors.foreground }}>{message}</Text>
     </View>;
   }
-  return <Editor key={`${params.workflowId ?? "default"}/${params.agentId ?? ""}`} definitions={workflows.data}
+  return <Editor key={params.runId ?? `${params.workflowId ?? "default"}/${params.agentId ?? ""}`} runId={params.runId} definitions={workflows.data}
     workflowId={params.workflowId} theme={theme} navigation={navigation} workspaceId={workspaceId} preferredAgent={params.agentId} tab={tab} />;
 }
 
-function Editor({ definitions, workflowId, theme, navigation, workspaceId, preferredAgent, tab }: {
+function Editor({ definitions, workflowId, theme, navigation, workspaceId, preferredAgent, runId, tab }: {
   definitions: (Workflow & { revision: string })[];
-  workflowId?: string; workspaceId?: string; preferredAgent?: string;
+  workflowId?: string; workspaceId?: string; preferredAgent?: string; runId?: string;
   theme: PluginScreenProps["theme"];
   navigation?: PluginScreenProps["navigation"];
   tab?: PluginTab;
@@ -126,7 +126,7 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
             return;
           }
           frame.current?.postMessage({ type: "workflow.load", workflow: baseline.current ?? initial.workflow,
-            isNew: !baseline.current, preferredAgent, closeWarning: typeof tab?.setModified === "function" });
+            isNew: !baseline.current, preferredAgent, runId, closeWarning: typeof tab?.setModified === "function" });
           return;
         }
         if (data.type === "workflow.save") {
@@ -206,8 +206,8 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
           const reply = data.type === "history.list" ? { type: "history.page", cursor: data.cursor }
             : { type: "history.detail", runId: data.runId };
           try {
-            if (!baseline.current) throw new Error("Save this workflow to view run history.");
-            const workflowId = baseline.current.id;
+            if (!baseline.current && !runId) throw new Error("Save this workflow to view run history.");
+            const workflowId = initial.workflow.id;
             const result = data.type === "history.list" ? await listHistory({ workflowId, cursor: data.cursor })
               : await readLog({ workflowId, agentId: data.agentId, runId: data.runId });
             frame.current?.postMessage({ ...reply, result });
