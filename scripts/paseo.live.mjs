@@ -130,7 +130,7 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   const pill = (name) => observer.getByRole("button", { name, exact: true }).waitFor({ timeout: 10000 });
   await pill("Run workflow");
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
-  await page.getByRole("heading", { name: "Run in this session", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "Choose a workflow", exact: true }).waitFor();
   await page.getByRole("button", { name: "Choose Synthetic retry integration", exact: true }).click();
   await page.getByRole("button", { name: "Change starting step", exact: true }).click();
   await page.getByRole("button", { name: "Start at Check progress", exact: true }).click();
@@ -141,6 +141,7 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   await viewer.setViewportSize({ width: 390, height: 720 });
   await viewer.goto(session.href);
   await viewer.getByRole("button", { name: "Awaiting message · Synthetic retry integration", exact: true }).click();
+  await viewer.getByRole("heading", { name: "Synthetic retry integration", exact: true }).waitFor();
   const viewLive = viewer.getByRole("button", { name: "View live workflow" });
   await viewLive.click({ trial: true });
   if (process.env.WORKFLOWS_SCREENSHOT_DIR) await viewer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "view-live.png") });
@@ -177,6 +178,9 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   if (process.env.WORKFLOWS_SCREENSHOT_DIR) await observer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "session-ended.png") });
   await observer.getByRole("button", { name: "Workflow ended · Synthetic retry integration", exact: true }).click();
   await observer.getByText(/Last decision · Check progress → Pass/).click({ trial: true });
+  await observer.getByRole("heading", { name: "Synthetic retry integration", exact: true }).waitFor();
+  await observer.getByText("Ended", { exact: true }).waitFor();
+  assert.equal(await observer.getByRole("heading", { name: "Workflow ended" }).count(), 0);
   assert.equal(await observer.getByRole("button", { name: /pending actions in other sessions/i }).count(), 0);
   if (process.env.WORKFLOWS_SCREENSHOT_DIR) await observer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "session-outcome.png") });
   await observer.close();

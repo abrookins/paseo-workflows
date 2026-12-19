@@ -13,18 +13,19 @@ import { InputFrame } from "./input-frame";
 import { SessionCheckpoint, type CheckpointAnswer } from "./checkpoint";
 import { PendingRuns, useOtherPendingRuns } from "./run-action";
 
-function sessionStatus(run: RunSummary) {
+function sessionStatus(run: RunSummary, standalone = false) {
+  const label = (state: string) => standalone ? `Workflow ${state.toLowerCase()}` : state;
   if (run.handoff === "released") return "Ready for handoff";
   if (run.handoff === "pausing") return "Preparing handoff";
   switch (run.status) {
-    case "waiting": return run.waitingForMessage ? "Awaiting message" : "Workflow running";
-    case "judging": return "Workflow running";
+    case "waiting": return run.waitingForMessage ? "Awaiting message" : label("Running");
+    case "judging": return label("Running");
     case "awaiting-input": return run.checkpoint?.approval ? "Needs approval" : "Needs input";
-    case "paused": return "Workflow paused";
-    case "error": return "Workflow error";
+    case "paused": return label("Paused");
+    case "error": return label("Error");
     case "exhausted": return "Limit reached";
-    case "canceled": return "Workflow canceled";
-    case "completed": return "Workflow ended";
+    case "canceled": return label("Canceled");
+    case "completed": return label("Ended");
   }
 }
 
@@ -47,7 +48,7 @@ export function SessionRunPill({ openPopover, host, agentId }: PluginComposerPil
   const { run } = useSessionRun(host.id, agentId, subscription.status !== "live");
   const current = run.data;
   const label = run.isError ? "Status unavailable" : run.isPending ? "Checking workflow…"
-    : current ? sessionStatus(current) : "Run workflow";
+    : current ? sessionStatus(current, true) : "Run workflow";
   return <ComposerPill icon="Workflow" label={label} title={current ? `${label} · ${current.title}` : label}
     onPress={() => openPopover(SessionRun)} />;
 }
@@ -139,9 +140,13 @@ function SessionRun({ host, agentId, theme, workspaceId, close }: PluginComposer
   return <View style={{ maxHeight: 380, backgroundColor: colors.surface0 }}>
     <ScrollView key={workflow?.id ?? current?.status} style={{ flexShrink: 1 }} contentContainerStyle={{ padding: 12, gap: 8 }}>
     {showStatus && <>
-    <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>{current ? sessionStatus(current) : "Run in this session"}</Text>
+    {!current && <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>Choose a workflow</Text>}
     {current && <View style={{ padding: 10, gap: 4, borderRadius: 6, backgroundColor: colors.surface1 }}>
-      <Text style={{ color: colors.foreground, fontWeight: "600" }}>{current.title}</Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>{current.title}</Text>
+        <Text accessibilityLiveRegion="polite" style={{ color: colors.foreground, backgroundColor: colors.surface2,
+          fontSize: 12, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 12 }}>{sessionStatus(current)}</Text>
+      </View>
       {active && <Text style={{ color: colors.foreground }}>Current step · {current.stepTitle || current.stepId}</Text>}
       {lastDecision && <Text style={{ color: colors.foreground }}>Last decision · {lastDecision.text}</Text>}
       {!paused && !lastDecision && <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{current.waitingForMessage
@@ -171,7 +176,7 @@ function SessionRun({ host, agentId, theme, workspaceId, close }: PluginComposer
       <Text style={{ color: colors.accent }}>Set up a new run</Text>
     </Pressable>}
     {!active && !resuming && <>
-      {current && !workflow && <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600" }}>Start another workflow</Text>}
+      {current && !workflow && <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600" }}>Start another run</Text>}
       {newRun && <Pressable accessibilityRole="button" onPress={() => { setNewRun(false); setWorkflow(undefined); setStepId(""); setChoosingStep(false); setInputDraft({}); }} style={{ paddingVertical: 8 }}>
         <Text style={{ color: colors.accent }}>Back to paused run</Text>
       </Pressable>}

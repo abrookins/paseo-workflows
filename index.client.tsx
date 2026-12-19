@@ -11,7 +11,6 @@ function WorkflowList({ host, theme, open }: Pick<PluginPopoverProps, "host" | "
   const colors = theme.colors;
   return <ScrollView style={{ backgroundColor: colors.surface0 }}>
     <View style={{ padding: 12, gap: 4 }}>
-      <Text style={{ color: colors.foregroundMuted, paddingHorizontal: 9, paddingVertical: 3, fontSize: 12 }}>Workflows</Text>
       {workflows.data ? <>
         {workflows.data.map((workflow) =>
           <Pressable key={workflow.id} accessibilityRole="button"
@@ -56,7 +55,7 @@ export default function contribute(client: PluginClientContext) {
     client.addScreen({ id: "builder", title: "Workflows", Component: Builder }),
     client.addSettingsScreen({ id: "credentials", title: "OpenAI", icon: "KeyRound", Component: Credentials }),
     client.addSidebarHeaderItem({ id: "workflows", title: "Workflows", Component: WorkflowsItem }),
-    client.addComposerPillItem({ id: "session-run", title: "Workflow", Component: SessionRunPill }),
+    client.addComposerPillItem({ id: "session-run", title: "Run controls", Component: SessionRunPill }),
     client.addWorkspacePanel({
       id: "builder", title: "Workflows", icon: "Workflow", params: builderParams,
       identity: ({ workflowId, runId }) => runId ? `run:${runId}` : workflowId ?? "evidence-loop", Component: Builder,
