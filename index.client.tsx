@@ -56,7 +56,7 @@ export default function contribute(client: PluginClientContext) {
     client.addScreen({ id: "builder", title: "Workflows", Component: Builder }),
     client.addSettingsScreen({ id: "credentials", title: "OpenAI", icon: "KeyRound", Component: Credentials }),
     client.addSidebarHeaderItem({ id: "workflows", title: "Workflows", Component: WorkflowsItem }),
-    client.addComposerPillItem({ id: "session-run", title: "Run workflow", Component: SessionRunPill }),
+    client.addComposerPillItem({ id: "session-run", title: "Workflow", Component: SessionRunPill }),
     client.addWorkspacePanel({
       id: "builder", title: "Workflows", icon: "Workflow", params: builderParams,
       identity: ({ workflowId }) => workflowId ?? "evidence-loop", Component: Builder,

@@ -111,6 +111,8 @@ const storedCheckpointSchema = checkpointStateSchema.extend({
 });
 
 export const runSummarySchema = z.object({
+  stepTitle: z.string().optional(),
+  waitingForMessage: z.boolean().optional(),
   resume: z.object({ revision: z.string().uuid(), step: z.string(), retry: z.boolean(), observe: z.boolean(), settings: z.string().optional() }).optional(),
   handoff: z.enum(["available", "requested", "released", "pausing"]).optional(),
   id: z.string(),

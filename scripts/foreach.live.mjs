@@ -115,7 +115,8 @@ test("Paseo runs two items in parallel with real child agents, then asks for one
 
   const approve = page.getByRole("button", { name: "Approve and continue", exact: true });
   await page.goto(session.href);
-  await page.getByRole("button", { name: "Workflow controls", exact: true }).click();
+  await page.getByRole("button", { name: "Needs input · Patch in parallel", exact: true }).click();
+  await page.getByText("Current step · Approve merge", { exact: true }).waitFor();
   await page.getByText("Merge api from fix-api? (completed)", { exact: true }).waitFor();
   await shot("live-parallel-approval");
   await approve.click();
