@@ -59,7 +59,7 @@ export default function contribute(client: PluginClientContext) {
     client.addComposerPillItem({ id: "session-run", title: "Workflow", Component: SessionRunPill }),
     client.addWorkspacePanel({
       id: "builder", title: "Workflows", icon: "Workflow", params: builderParams,
-      identity: ({ workflowId }) => workflowId ?? "evidence-loop", Component: Builder,
+      identity: ({ workflowId, runId }) => runId ? `run:${runId}` : workflowId ?? "evidence-loop", Component: Builder,
     }),
     client.addWorkspacePanel({
       id: "library", title: "Workflow library", icon: "Workflow", locations: ["explorer"], Component: ExplorerList,

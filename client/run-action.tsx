@@ -11,21 +11,29 @@ import { SessionCheckpoint } from "./checkpoint";
 type Surface = Pick<PluginHostProps, "host" | "theme">;
 type PendingRun = z.output<typeof pendingRunsSchema>["runs"][number];
 
-export function PendingRuns({ host, theme, close }: Surface & { close: () => void }) {
-  const colors = theme.colors;
+export function useOtherPendingRuns(hostId: string, agentId: string, enabled: boolean) {
   const list = useRpc(listPendingRuns);
+  return useQuery({
+    queryKey: ["pending-workflow-runs", hostId], queryFn: () => list({}), enabled, refetchInterval: 5000,
+    select: ({ runs }) => runs.filter((run) => run.agentId !== agentId),
+  });
+}
+
+export function PendingRuns({ host, theme, close, runs }: Surface & {
+  close: () => void; runs: ReturnType<typeof useOtherPendingRuns>;
+}) {
+  const colors = theme.colors;
   const [selected, setSelected] = useState<PendingRun>();
-  const runs = useQuery({ queryKey: ["pending-workflow-runs", host.id], queryFn: () => list({}), enabled: !selected });
   return <ScrollView style={{ maxHeight: 360, backgroundColor: colors.surface0 }} contentContainerStyle={{ padding: 12, gap: 8 }}>
     <Pressable accessibilityRole="button" onPress={selected ? () => setSelected(undefined) : close} style={{ paddingVertical: 8 }}>
-      <Text style={{ color: colors.accent }}>{selected ? "Back to pending actions" : "Back to run workflow"}</Text>
+      <Text style={{ color: colors.accent }}>{selected ? "Back to pending actions" : "Back to this session"}</Text>
     </Pressable>
     {selected ? <RunAction host={host} theme={theme} data={selected} /> : <>
-      <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600" }}>Pending workflow actions</Text>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600" }}>Pending actions in other sessions</Text>
       {runs.isPending && <Text style={{ color: colors.foregroundMuted }}>Checking saved runs…</Text>}
       {runs.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>Could not list pending workflow actions.</Text>}
-      {runs.data?.total === 0 && <Text style={{ color: colors.foregroundMuted }}>No pending workflow actions.</Text>}
-      {runs.data?.runs.map((run) => <Pressable key={run.runId} accessibilityRole="button" onPress={() => setSelected(run)}
+      {runs.data?.length === 0 && <Text style={{ color: colors.foregroundMuted }}>No pending actions in other sessions.</Text>}
+      {runs.data?.map((run) => <Pressable key={run.runId} accessibilityRole="button" onPress={() => setSelected(run)}
         style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1 }}>
         <Text style={{ color: colors.foreground }}>{run.title}</Text>
         <Text style={{ color: colors.foregroundMuted }}>

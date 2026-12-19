@@ -137,8 +137,24 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   await page.getByRole("button", { name: "Start workflow", exact: true }).click();
   await page.getByText("Send a message in this chat to continue.", { exact: true }).waitFor();
   await pill("Awaiting message · Synthetic retry integration");
+  const viewer = await context.newPage();
+  await viewer.setViewportSize({ width: 390, height: 720 });
+  await viewer.goto(session.href);
+  await viewer.getByRole("button", { name: "Awaiting message · Synthetic retry integration", exact: true }).click();
+  const viewLive = viewer.getByRole("button", { name: "View live workflow" });
+  await viewLive.click({ trial: true });
+  if (process.env.WORKFLOWS_SCREENSHOT_DIR) await viewer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "view-live.png") });
+  await viewLive.click();
+  const live = viewer.frameLocator(`[data-testid=workflows-builder-${id}]`);
+  await live.getByRole("heading", { name: "Synthetic retry integration" }).waitFor({ timeout: 10000 });
+  await live.getByTestId("rf__node-decision").locator(".step-card.selected").waitFor();
+  await live.getByRole("button", { name: "Previous event" }).click();
+  await live.getByRole("button", { name: "Follow live" }).click();
+  if (process.env.WORKFLOWS_SCREENSHOT_DIR) await viewer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "session-diagram.png") });
   await page.getByRole("button", { name: "Pause workflow", exact: true }).click();
   await pill("Workflow paused · Synthetic retry integration");
+  await live.getByRole("status").filter({ hasText: "paused" }).waitFor({ timeout: 10000 });
+  await viewer.close();
   await page.setViewportSize({ width: 1500, height: 950 });
   await page.goto(session.href);
   await page.getByRole("button", { name: "Workflow paused · Synthetic retry integration", exact: true }).click();
@@ -161,6 +177,7 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   if (process.env.WORKFLOWS_SCREENSHOT_DIR) await observer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "session-ended.png") });
   await observer.getByRole("button", { name: "Workflow ended · Synthetic retry integration", exact: true }).click();
   await observer.getByText(/Last decision · Check progress → Pass/).click({ trial: true });
+  assert.equal(await observer.getByRole("button", { name: /pending actions in other sessions/i }).count(), 0);
   if (process.env.WORKFLOWS_SCREENSHOT_DIR) await observer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "session-outcome.png") });
   await observer.close();
   assert.match(history, /→ Fail[\s\S]+Retry 1 of 1[\s\S]+→ Pass[\s\S]+Workflow complete/);
@@ -200,6 +217,8 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   await page.getByRole("button", { name: "Start workflow", exact: true }).click();
   const pending = await terminalRun(runFile, second.id);
   assert.equal(pending.status, "awaiting-input");
+  await page.getByRole("button", { name: "Approve and continue", exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: /pending actions in other sessions/i }).count(), 0);
   assert.equal(JSON.parse(await remote("plugin", "reload", "workflows", "--json")).status, "running");
   const coordinator = JSON.parse(await remote("agent", "run", "--provider", "codex", "--workspace", workspace.workspaceId,
     "--title", "Workflow approval chat", "--wait-timeout", "20s", "--json",
@@ -209,7 +228,10 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   await page.goto(coordinatorUrl.href);
   await page.getByText(pending.id, { exact: true }).waitFor();
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
-  await page.getByRole("button", { name: "Pending workflow actions", exact: true }).click();
+  const otherSessions = page.getByRole("button", { name: "View pending actions in other sessions", exact: true });
+  await otherSessions.click({ trial: true });
+  if (process.env.WORKFLOWS_SCREENSHOT_DIR) await page.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "other-sessions.png") });
+  await otherSessions.click();
   await page.getByRole("button", { name: /Checkpoint recovery.*Awaiting input/ }).click();
   const approve = page.getByRole("button", { name: "Approve and continue", exact: true });
   await approve.waitFor({ timeout: 15000 }).catch(async (error) => {
@@ -242,6 +264,10 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   assert.equal(recovered.events.filter(({ text }) => text === "Agent turn completed.").length, 1);
   assert.match(recovered.events.find(({ messageId, prompt }) => messageId && prompt).prompt, /"source":"paseo-client"/);
   assert.equal(recovered.events.find(({ outcome }) => outcome).outcome.id, "pass");
+  await page.getByRole("button", { name: "Back to pending actions" }).click();
+  await page.getByText("No pending actions in other sessions.", { exact: true }).waitFor({ timeout: 10000 });
+  await page.getByRole("button", { name: "Back to this session" }).click();
+  assert.equal(await page.getByRole("button", { name: /pending actions in other sessions/i }).count(), 0);
   assert.deepEqual(pageErrors, []);
   if (process.env.WORKFLOWS_SCREENSHOT) await page.screenshot({ path: process.env.WORKFLOWS_SCREENSHOT });
   await page.close();

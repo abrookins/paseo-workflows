@@ -11,7 +11,10 @@ type Page = z.output<typeof historyPageSchema>;
 type Log = z.output<typeof historyLogSchema>;
 const send = (message: object) => window.parent.postMessage(message, "*");
 
-export function HistoryPanel({ openRun }: { openRun: (agentId: string) => void }) {
+export function HistoryPanel({ openRun, target }: {
+  openRun?: (agentId: string) => void;
+  target?: { runId: string; agentId: string };
+}) {
   const [page, setPage] = useState<Page | null>(null);
   const [selectedId, setSelectedId] = useState<string>();
   const [loading, setLoading] = useState(true);
@@ -20,8 +23,8 @@ export function HistoryPanel({ openRun }: { openRun: (agentId: string) => void }
   const [logError, setLogError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const selected = page?.runs.find(({ id }) => id === selectedId) ?? page?.runs[0];
-  const runId = selected?.id;
-  const agentId = selected?.agentId;
+  const runId = target?.runId ?? selected?.id;
+  const agentId = target?.agentId ?? selected?.agentId;
   const status = log && log.id === runId ? log.status : selected?.status;
   const live = Boolean(status && isRunning(status));
 
@@ -32,6 +35,7 @@ export function HistoryPanel({ openRun }: { openRun: (agentId: string) => void }
   }
 
   useEffect(() => {
+    if (target) return;
     function receive({ source, data }: MessageEvent) {
       if (source !== window.parent || data?.type !== "history.page") return;
       const next = historyPageSchema.safeParse(data.result);
@@ -48,7 +52,7 @@ export function HistoryPanel({ openRun }: { openRun: (agentId: string) => void }
     window.addEventListener("message", receive);
     loadPage();
     return () => window.removeEventListener("message", receive);
-  }, []);
+  }, [target]);
 
   useEffect(() => {
     if (!runId || !agentId) return;
@@ -74,10 +78,22 @@ export function HistoryPanel({ openRun }: { openRun: (agentId: string) => void }
   }, [runId, agentId, refresh]);
 
   useEffect(() => {
-    if (!runId || !agentId || !live) return;
+    if (!runId || !agentId || !(live || (target && status === "paused"))) return;
     const interval = window.setInterval(() => send({ type: "history.log", runId, agentId }), 1800);
     return () => window.clearInterval(interval);
-  }, [runId, agentId, live]);
+  }, [runId, agentId, live, status, target]);
+
+  const timeline = log && log.id === runId ? <EventLog key={runId} log={log} />
+    : logError ? <p className="run-error" role="alert">{logError}</p> : <p className="help" role="status">Loading events…</p>;
+  if (target) return <section className="workflow-history live-run" aria-label="Run timeline">
+    <div className="section-head history-heading">
+      <h2>{log?.workflow?.title || "Workflow run"}</h2>
+      {status && <span role="status" className={`run-status ${status}`}>{status === "awaiting-input" ? "Needs input"
+        : live ? "Live" : status === "completed" ? "Ended" : status}</span>}
+      {logError && <button className="button small" type="button" onClick={() => setRefresh((count) => count + 1)}>Retry</button>}
+    </div>
+    <article className="history-log">{timeline}</article>
+  </section>;
 
   return <section className="workflow-history" aria-label="Workflow history">
     <div className="section-head history-heading">
@@ -104,11 +120,10 @@ export function HistoryPanel({ openRun }: { openRun: (agentId: string) => void }
           onClick={() => loadPage(page.nextCursor ?? undefined)}>Load older runs</button>}
       </div>
       <article className="history-log" aria-label="Run timeline">
-        {status === "paused" && (selected.current
+        {status === "paused" && openRun && (selected.current
           ? <button type="button" className="button accent" onClick={() => openRun(selected.agentId)}>Open paused run</button>
           : <p className="help">A newer run replaced this run on its agent. Only its history is available.</p>)}
-        {logError && <p className="run-error" role="alert">{logError}</p>}
-        {log && log.id === runId ? <EventLog key={runId} log={log} /> : !logError && <p className="help" role="status">Loading events…</p>}
+        {timeline}
       </article>
     </div>}
   </section>;
@@ -139,7 +154,11 @@ function EventLog({ log }: { log: Log }) {
           onChange={(change) => setIndex(Number(change.target.value))} />
         <button className="button small" type="button" disabled={index === last} onClick={() => setIndex(index + 1)}>Next event</button>
       </div>
-      <div className="history-position" aria-live="polite">{index + 1} of {last + 1} events</div>
+      <div className="history-position" aria-live="polite">{index + 1} of {last + 1} events
+        {index < last && <button className="button small" type="button" onClick={() => setCursor(null)}>
+          {isRunning(log.status) ? "Follow live" : "Latest event"}
+        </button>}
+      </div>
     </div>}
     {log.workflow && <section className="history-canvas" aria-label="Recorded workflow graph">
       <Graph workflow={log.workflow} selected={event?.stepId ?? null} selectedRoute={step && route ? `${step.id}/${route.id}` : undefined}

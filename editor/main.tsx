@@ -37,6 +37,7 @@ function App() {
   const deleteDialog = useRef<HTMLDialogElement>(null);
   const workflowJson = useRef<HTMLTextAreaElement>(null);
   const [preferredAgent, setPreferredAgent] = useState<string>();
+  const [runId, setRunId] = useState<string>();
   const [run, setRun] = useState<RunSummary | null>(null);
   const [arrangement, setArrangement] = useState(0);
 
@@ -52,6 +53,7 @@ function App() {
           if (event.data.isNew) setMode("settings");
           if (typeof event.data.preferredAgent === "string") {
             setPreferredAgent(event.data.preferredAgent);
+            if (typeof event.data.runId === "string") setRunId(event.data.runId);
             setMode("run");
           }
           setSavedTitle(event.data.isNew ? null : parsed.data.title);
@@ -305,6 +307,10 @@ function App() {
     setSave("ready");
     setNotice("");
   }
+
+  if (runId && preferredAgent) return <main className="builder" aria-label="Workflow run">
+    <HistoryPanel target={{ runId, agentId: preferredAgent }} />
+  </main>;
 
   if (deletion === "done") return <main className="builder" aria-label="Workflow builder">
     <div className="loading" role="status">Workflow deleted. Run history was kept.</div>

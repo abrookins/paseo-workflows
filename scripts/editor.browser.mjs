@@ -289,6 +289,15 @@ test("scrubs the recorded graph and inspects matching turn inputs and outputs", 
   await frame.getByRole("button", { name: /Older run/ }).click();
   await frame.getByText("This run has no saved input values.", { exact: true }).waitFor();
   assert.equal(await frame.getByRole("region", { name: "Recorded workflow graph" }).count(), 0);
+
+  // A session link must keep the original graph even after the definition changes.
+  await page.evaluate(({ run, workflow }) => {
+    document.querySelector("#builder").contentWindow.postMessage({ type: "workflow.load",
+      workflow: { ...workflow, title: "Edited later" }, preferredAgent: run.agentId, runId: run.id }, "*");
+  }, { run, workflow });
+  await frame.getByRole("main", { name: "Workflow run" }).getByRole("heading", { name: "Timeline", exact: true }).waitFor();
+  await frame.getByTestId("rf__node-end").locator(".step-card.selected").waitFor();
+  assert.equal(await frame.getByRole("button", { name: "Save workflow" }).count(), 0);
 });
 
 test("edits workflow and checkpoint schemas and submits their typed inputs", { timeout: 18000 }, async (t) => {

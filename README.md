@@ -76,6 +76,8 @@ The Command Center offers **Open Workflows tab** and **Run a workflow on this ag
 
 The button above the message box shows the workflow status, even with the menu closed. Select **Workflow running** to see the name and current step or to pause the run. **Awaiting message** means the workflow waits for you to send a chat message. Select **Workflow paused** to resume. **Workflow ended** means the run reached an End step. Select it to see the last decision, if there was one.
 
+Select **View live workflow** to follow this run in a separate tab. The diagram uses the version that started the run. Select an earlier event to inspect it and **Follow live** to return to the latest step.
+
 In the editor, select **Run** and choose the same agent. You can also select the run in **History** and choose **Open paused run**.
 
 - **Pause workflow** interrupts the workflow’s agent turn and saves progress. This includes a pending approval. Earlier versions called this action **Stop workflow**.
@@ -86,7 +88,7 @@ A private run can resume on its original agent until you start another run there
 
 ### Answer a checkpoint or retry a decision
 
-In any chat on the same host, open the workflow control above the message box and select **Pending workflow actions**. Select the waiting run and read the checkpoint before choosing **Approve and continue** or **Decline**. The workflow continues in the original agent session.
+In the original session, open the workflow control above the message box to see the checkpoint. From another chat on the same host, open that control and select **View pending actions in other sessions**. This link appears only when another session has a pending action. Select the waiting run and read the checkpoint before choosing **Approve and continue** or **Decline**. The workflow continues in the original session.
 
 If an approval route needs the judge and Workflows cannot load its credential, the checkpoint stays pending. Restore the credential and answer the checkpoint again. If a judge request fails after the agent finishes its work, use **Retry decision** to reuse the saved evidence without repeating that work. The original completed turn must still be the agent’s latest turn.
 
@@ -100,7 +102,7 @@ Open **Versions** to preview a past definition or restore it as a new version. A
 
 Paseo records votes and decides when a Checkpoint can continue. Slack is currently the only notification channel. Each person gets a direct message with the question and **Approve** and **Decline** buttons. By default, the first answer decides the checkpoint. In this mode you can also answer in Paseo to close the Slack messages.
 
-Keep Paseo running on the machine that started the run. After restarting Paseo, open the run or **Pending workflow actions** before replying in Slack. A restart keeps recorded votes and retries missing deliveries.
+Keep Paseo running on the machine that started the run. After restarting Paseo, open the run or **View pending actions in other sessions** before replying in Slack. A restart keeps recorded votes and retries missing deliveries.
 
 Check the recipients before running an imported workflow. Slack receives the workflow, step and agent names and the rendered question. Keep secrets out of those fields.
 
@@ -170,7 +172,7 @@ In a supported Paseo agent session, ask the agent to build or inspect a workflow
 | `workflows_preview` | Check a graph and simulate a route with sample inputs, turns, and outcomes. |
 | `workflows_versions`, `workflows_restore` | Inspect saved versions and restore one with user confirmation. |
 | `workflows_observe`, `workflows_status` | Attach a saved workflow to the current agent’s turn and check its run status. |
-| `workflows_pending` | Find runs on the same host that need a checkpoint answer or can retry a decision. Open **Pending workflow actions** in Paseo to act on them. |
+| `workflows_pending` | Find runs on the same host that need a checkpoint answer or can retry a decision. Open the original session or **View pending actions in other sessions** to act on them. |
 
 ## Private and shared workflows
 
