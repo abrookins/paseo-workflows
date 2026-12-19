@@ -7,6 +7,8 @@ import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyV
 import { validateCheckpointInputs, validateInputs, validateStepSchemas } from "./inputs.ts";
 import { readOutputs, withOutputs } from "./outputs.ts";
 import type { Judge } from "./openai.ts";
+import { hasActiveDelegates, needsRecovery, type resumeInput, type handoffInput } from "../shared/run.ts";
+import type { WorkspaceStore } from "./workspace-store.ts";
 import type { Store } from "./store.ts";
 import type { z } from "zod";
 
@@ -20,7 +22,7 @@ export interface AgentPort {
 
 type EventDetails = Omit<RunEvent, "id" | "time" | "text">;
 type PromptRecord = Pick<RunEvent, "bindings"> & { prompt: string };
-type RunStore = Pick<Store, "get" | "put" | "archive">;
+type RunStore = Pick<Store, "get" | "put" | "archive"> & Partial<Pick<WorkspaceStore, "bind" | "sync" | "load">>;
 // A run that keeps restarting loops without waiting for an agent would otherwise never reach the transition limit.
 const maxLoopIterations = 500;
 
@@ -49,6 +51,70 @@ export class Runner {
     return run;
   }
 
+  async handoff({ agentId, runId, requested }: z.output<typeof handoffInput>) {
+    const run = this.get(agentId);
+    if (!run?.shared || run.id !== runId || run.status !== "waiting" || !run.handoff) {
+      throw new Error("This step is no longer available for handoff.");
+    }
+    run.handoff = requested ? "requested" : "available";
+    this.save(run, requested ? "Will release the run after this step." : "Handoff canceled.");
+    await this.store.sync!(run);
+    return run;
+  }
+
+  async resume(input: z.output<typeof resumeInput>, agent: AgentPort) {
+    if (!this.store.load || !this.store.bind) throw new Error("Shared workflows require Redis.");
+    const { run, raw } = await this.store.load(input.workflowId, input.runId, input.revision);
+    if (!run.shared?.cursor) throw new Error("This run cannot be resumed.");
+    if (needsRecovery(run) && !input.confirmRetry) throw new Error("Check for unfinished work before retrying this step.");
+    if (hasActiveDelegates(run) && !agent.launchDelegate) throw new Error("Choose a host that can run delegated work.");
+    const snapshot = await agent.snapshot();
+    if (snapshot.blocked || snapshot.turnId) throw new Error("Choose an idle agent to resume this workflow.");
+    const previous = this.get(input.agentId);
+    if (previous && isRunning(previous.status) && (previous.id !== run.id || !previous.checkpoint)) {
+      throw new Error("This agent already has a workflow running.");
+    }
+    if (previous && previous.id !== run.id) this.store.archive(previous);
+    const from = run.agentTitle || run.agentId;
+    run.handoff = undefined;
+    run.shared.execution = randomUUID();
+    run.agentId = input.agentId;
+    run.agentTitle = snapshot.title;
+    run.turnId = run.messageId = run.lastJudgedTurn = null;
+    run.status = run.checkpoint && !hasActiveDelegates(run) ? "awaiting-input" : "judging";
+    this.store.bind(run, raw);
+    this.save(run, `Resumed from ${from} on ${snapshot.title || input.agentId}.`);
+    await this.store.sync!(run);
+    // Moving a pending checkpoint never answers it or changes its identity.
+    if (run.status === "awaiting-input") return run;
+    for (const [key, task] of Object.entries(run.delegates)) {
+      if (task.status !== "running") continue;
+      const step = run.workflow.steps.find((item) => item.id === delegateStepId(key));
+      if (step?.kind !== "delegate") throw new Error("Missing delegated step.");
+      // Parallel loop item prompts depend on the item, not the last value in the loop.
+      const loop = run.workflow.steps.find((item) => item.kind === "foreach" && item.parallel && item.each === step.id);
+      if (loop && run.loops[loop.id]) {
+        const index = Number(key.split("#")[1]);
+        const { items } = run.loops[loop.id];
+        run.results[loop.id] = { item: items[index], index: index + 1, total: items.length };
+      }
+      await this.launchDelegate(run, step, agent, task.attempt + 1, this.shutdown.signal, undefined, key);
+      if (!this.current(run)) return this.get(run.agentId) ?? run;
+    }
+    if (run.checkpoint) {
+      run.status = "awaiting-input";
+      this.save(run, "Waiting for your decision.");
+      await this.store.sync!(run);
+    } else if (run.shared.prompt) {
+      const text = run.shared.prompt;
+      await this.send(run, agent, run.nextStep, text, { prompt: redactForRun(run)(text) });
+      await this.store.sync!(run);
+    } else {
+      await this.advance(run, run.shared.cursor, agent);
+    }
+    return this.get(run.agentId) ?? run;
+  }
+
   async start(workflow: Workflow, options: RunOptions, agent: AgentPort) {
     const stepId = options.stepId ?? workflow.steps.find(({ kind }) => kind === "start")?.id;
     if (!stepId) throw new Error("Choose a step to start from.");
@@ -70,8 +136,14 @@ export class Runner {
       turnId: null, messageId: null, nextStep: null, transitions: 0, lastJudgedTurn: null, inputs, results: {}, approvalReceipts: {}, delegates: {},
       loops: {}, loopIterations: 0,
     };
+    if (workflow.visibility === "shared") {
+      if (!this.store.bind) throw new Error("Connect Redis before starting a shared workflow.");
+      run.shared = { execution: randomUUID(), revision: randomUUID(), cursor: stepId };
+      this.store.bind(run, null);
+    }
     if (previous) this.store.archive(previous);
     this.save(run, "Started workflow.", { turnId: snapshot.turnId ?? undefined });
+    if (run.shared) await this.store.sync!(run);
     if (previous) await this.stopDelegates(previous, agent);
     await this.advance(run, stepId, agent, undefined, options.silent, snapshot.turnId);
     return this.get(run.agentId) ?? run;
@@ -97,6 +169,7 @@ export class Runner {
     const receipt: ApprovalReceipt = { source, runId, stepId: step.id, checkpointId, choice, scope: run.checkpoint!.message, response };
     run.approvalReceipts[step.id] = receipt;
     run.checkpoint = null;
+    if (run.shared) run.shared.cursor = step[choice];
     run.status = "judging";
     const redact = redactForRun(run);
     this.save(run, choice === "approved" ? "User approved the checkpoint." : "User declined the checkpoint.", {
@@ -206,18 +279,38 @@ export class Runner {
         outputs = historyValues(run.results[step.id], redactForRun(run));
       }
       if (!run.objective) run.objective = initialObjective(turn, redactForRun(run));
+      if (run.shared) {
+        run.shared.prompt = undefined;
+        run.shared.cursor = run.nextStep;
+        run.shared.evidence = evidence(run.objective, turn, run.includeToolOutput, redactForRun(run));
+      }
+      if (run.shared && run.handoff === "requested" && run.nextStep) {
+        run.handoff = "released";
+        run.status = "paused";
+        run.turnId = run.messageId = null;
+        this.save(run, "Step completed. Ready for handoff.", { turnId, nextStepId: run.nextStep, ...transcript(), outputs });
+        await this.store.sync!(run);
+        return;
+      }
+      run.handoff = undefined;
       this.save(run, "Agent turn completed.", { turnId, nextStepId: run.nextStep ?? undefined, ...transcript(), outputs });
       run.turnId = null;
       run.messageId = null;
       await this.advance(run, run.nextStep, agent, turn);
     } catch {
+      if (run.shared) await this.store.sync!(run);
       if (this.current(run)) this.finish(run, interruption ? "paused" : "error", interruption ?? "Could not read the completed agent turn.", { turnId });
     }
   }
 
   agentUnavailable(agentId: string, archived = false) {
     const run = this.get(agentId);
-    if (run && isRunning(run.status) && (archived || run.status !== "awaiting-input")) {
+    if (run?.shared && run.status === "awaiting-input" && hasActiveDelegates(run)) {
+      run.status = "paused";
+      this.save(run, "Agent closed while waiting for a decision and delegated work.");
+      return;
+    }
+    if (run && isRunning(run.status) && (run.status !== "awaiting-input" || (archived && !run.shared))) {
       this.finish(run, "paused", "The agent closed or was archived.", undefined, !archived);
     }
   }
@@ -284,6 +377,10 @@ export class Runner {
     this.save(run, `Started delegate "${step.title}" (attempt ${attempt}).`, {
       ...rendered.record, prompt: withOutputs(rendered.record.prompt + correction, step, redactForRun(run)), ...details,
     }, [key, task]);
+    if (run.shared) {
+      await this.store.sync!(run);
+      if (!this.current(run)) return;
+    }
     try {
       await agent.launchDelegate({
         agentId: task.agentId, messageId: task.messageId, title: step.title,
@@ -369,6 +466,7 @@ export class Runner {
     const completed = results.filter(({ status }) => status === "completed").length;
     delete run.loops[loop.id];
     run.results[loop.id] = { total: items.length, completed, failed: items.length - completed, results };
+    if (run.shared) run.shared.cursor = loop.next;
     if (items.length) this.save(run, `Finished all ${items.length} items: ${completed} completed, ${items.length - completed} failed.`, {
       nextStepId: loop.next ?? undefined, outputs: historyValues(run.results[loop.id], redactForRun(run)),
     });
@@ -376,12 +474,17 @@ export class Runner {
   }
 
   private async advance(run: StoredRun, target: string | null, agent: AgentPort, turn?: Turn, silent = false, observed?: string | null) {
-    let review = "";
+    let review = run.shared?.review ?? "";
     const controller = new AbortController();
     const { signal } = controller;
     this.underway.set(run.id, controller);
     try {
       while (target && !signal.aborted && this.current(run)) {
+        if (run.shared) {
+          await this.store.sync!(run);
+          if (!this.current(run)) return;
+          run.shared.cursor = target;
+        }
         if (run.pendingDecision?.stepId !== target && ++run.transitions > 200) {
           this.finish(run, "exhausted", "Reached the workflow transition limit (200).");
           return;
@@ -401,6 +504,7 @@ export class Runner {
             this.finish(run, "completed", "Workflow complete.");
             return;
           case "checkpoint": {
+            if (run.shared) run.shared.evidence = undefined;
             const rendered = renderPrompt(run, step.message);
             run.checkpoint = { id: randomUUID(), message: rendered.text, inputSchema: step.inputSchema };
             run.status = "awaiting-input";
@@ -418,6 +522,7 @@ export class Runner {
             const index = loop ? loop.index + 1 : 0;
             if (index >= items.length) {
               delete run.loops[step.id];
+              if (run.shared) run.shared.cursor = step.next;
               this.save(run, items.length ? `Finished all ${items.length} items.` : "The list is empty. Skipping its steps.",
                 { nextStepId: step.next ?? undefined });
               target = step.next;
@@ -432,6 +537,7 @@ export class Runner {
             run.loops[step.id] = { items, index };
             run.results[step.id] = { item: items[index], index: index + 1, total: items.length };
             run.transitions = 0;
+            if (run.shared) run.shared.cursor = step.each;
             this.save(run, `Item ${index + 1} of ${items.length}.`, {
               nextStepId: step.each ?? undefined, outputs: historyValues(run.results[step.id], redactForRun(run)),
             });
@@ -470,6 +576,7 @@ export class Runner {
               return;
             }
             for (const id of step.delegates) run.results[id] = tasks[id].outputs!;
+            if (run.shared) run.shared.cursor = step.next;
             this.save(run, "Collected delegated results.");
             target = step.next;
             break;
@@ -489,24 +596,27 @@ export class Runner {
             return;
           }
           case "decision": {
-            if (!turn) {
+            const savedEvidence = run.shared?.evidence;
+            if (!turn && !savedEvidence) {
               const snapshot = observed === undefined ? await agent.snapshot() : { turnId: observed };
               if (this.current(run)) this.wait(run, step.id, snapshot.turnId, null);
               return;
             }
+            const turnId = turn?.id ?? run.pendingDecision?.turnId ?? run.shared!.execution;
             const rendered = renderPrompt(run, step.prompt);
             const pending = run.pendingDecision ?? {
-              stepId: step.id, turnId: turn.id, decision: { prompt: rendered.record.prompt, outcomes: step.outcomes },
-              evidence: evidence(run.objective, turn, run.includeToolOutput, redactForRun(run)),
+              stepId: step.id, turnId, decision: { prompt: rendered.record.prompt, outcomes: step.outcomes },
+              evidence: savedEvidence ?? evidence(run.objective, turn!, run.includeToolOutput, redactForRun(run)),
             };
             run.pendingDecision = pending;
-            this.save(run, `Judging ${step.title || "the turn"} with Luna.`, { turnId: turn.id, ...rendered.record });
+            this.save(run, `Judging ${step.title || "the turn"} with Luna.`, { turnId, ...rendered.record });
+            if (run.shared) await this.store.sync!(run);
             let result;
             try {
               result = await this.judge.decide(pending.decision, pending.evidence, signal);
             } catch (error) {
               if (!signal.aborted && this.current(run)) this.finish(run, "error", error instanceof Error ? scrub(error.message) : "The decision failed.",
-                { turnId: turn.id }, true);
+                { turnId }, true);
               return;
             }
             if (!await this.stillOwnsTurn(run, agent, turn, signal)) return;
@@ -514,8 +624,12 @@ export class Runner {
             if (!outcome) throw new Error("Luna returned an unknown outcome.");
             run.pendingDecision = undefined;
             review = `${pending.decision.prompt}\nSelected outcome: ${outcome.label}${outcome.description ? ` — ${outcome.description}` : ""}`;
+            if (run.shared) {
+              run.shared.review = review;
+              run.shared.cursor = outcome.target;
+            }
             this.save(run, `${step.title || "Decision"} → ${outcome.label}${result.confidence === undefined ? "" : ` (${Math.round(result.confidence * 100)}%)`}`, {
-              turnId: turn.id, outcome: { id: outcome.id, label: outcome.label, confidence: result.confidence },
+              turnId, outcome: { id: outcome.id, label: outcome.label, confidence: result.confidence },
               nextStepId: outcome.target ?? undefined,
               judgment: { decision: pending.decision, evidence: pending.evidence }, bindings: rendered.record.bindings,
             });
@@ -527,6 +641,7 @@ export class Runner {
             const used = Object.hasOwn(run.retries, step.id) ? run.retries[step.id] : 0;
             if (used >= limit) {
               if (step.exhausted) {
+                if (run.shared) run.shared.cursor = step.exhausted;
                 this.save(run, `Reached the retry limit (${limit}). Following the exhaustion route.`, { nextStepId: step.exhausted });
                 target = step.exhausted;
                 break;
@@ -574,6 +689,7 @@ export class Runner {
         { turnId: turn?.id });
     } finally {
       if (this.underway.get(run.id) === controller) this.underway.delete(run.id);
+      if (run.shared) await this.store.sync!(run);
     }
   }
 
@@ -583,8 +699,19 @@ export class Runner {
     const messageId = randomUUID();
     const stepTitle = run.workflow.steps.find(({ id }) => id === run.stepId)?.title.trim() || run.stepId;
     const heading = `${run.title} · ${stepTitle}\n\n`;
+    if (run.shared) {
+      run.shared.prompt = text;
+      run.shared.cursor = run.stepId;
+      run.shared.evidence = run.shared.review = undefined;
+      run.nextStep = next;
+    }
     recordRetry?.(messageId);
     this.wait(run, next, null, messageId, { ...record, prompt: redactForRun(run)(heading) + record.prompt });
+    if (run.shared) {
+      await this.store.sync!(run);
+      const live = this.get(run.agentId);
+      if (this.shutdown.signal.aborted || live?.messageId !== messageId || live.status !== "waiting") return;
+    }
     try {
       await agent.send(heading + text, messageId);
     } catch {
@@ -609,6 +736,9 @@ export class Runner {
 
   private wait(run: StoredRun, next: string | null, turnId: string | null, messageId: string | null, record?: PromptRecord) {
     run.status = "waiting";
+    if (run.shared && next && run.handoff !== "requested" && !hasActiveDelegates(run)) {
+      run.handoff = "available";
+    }
     run.turnId = turnId;
     run.messageId = messageId;
     run.nextStep = next;
@@ -618,10 +748,11 @@ export class Runner {
   private current(run: StoredRun) {
     if (this.shutdown.signal.aborted) return false;
     const saved = this.get(run.agentId);
-    return saved?.id === run.id && saved.status === "judging" && saved.lastJudgedTurn === run.lastJudgedTurn;
+    return saved?.id === run.id && saved.shared?.execution === run.shared?.execution && saved.status === "judging" && saved.lastJudgedTurn === run.lastJudgedTurn;
   }
 
   private finish(run: StoredRun, status: StoredRun["status"], message: string, details?: EventDetails, preserveDecision = false) {
+    run.handoff = undefined;
     run.checkpoint = null;
     if (!preserveDecision) run.pendingDecision = undefined;
     run.status = status;

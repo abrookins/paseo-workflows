@@ -48,7 +48,12 @@ export function editHistory(previous: EditHistory, action: Action): EditHistory 
   const { current, undo, redo } = previous;
   switch (action.type) {
     case "load": return createEditHistory(action.workflow, action.unsaved);
-    case "saved": return { ...previous, saved: action.draft };
+    case "saved": {
+      if (previous.saved?.workflow.visibility === action.draft.workflow.visibility) return { ...previous, saved: action.draft };
+      // After the first save, undo and redo can edit the graph but cannot move its storage.
+      const pin = (draft: EditorDraft) => ({ ...draft, workflow: { ...draft.workflow, visibility: action.draft.workflow.visibility } });
+      return { ...previous, current: pin(current), saved: action.draft, undo: undo.map(pin), redo: redo.map(pin) };
+    }
     case "endGroup": return previous.group ? { ...previous, group: undefined } : previous;
     case "edit": {
       const next = action.apply(current);

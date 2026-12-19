@@ -95,7 +95,7 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
       {workflows.data?.length === 0 && <Text style={{ color: colors.foregroundMuted }}>Save a workflow to run it here.</Text>}
       {workflow && <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", flexShrink: 1 }}>
-          Start at · {workflow.title || workflow.id}
+          Start at · {workflow.title || workflow.id}{workflow.visibility === "shared" ? " · Shared" : ""}
         </Text>
         <Pressable accessibilityRole="button" disabled={action.isPending} onPress={() => {
           action.reset();
@@ -105,6 +105,9 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
           <Text style={{ color: colors.accent }}>Change workflow</Text>
         </Pressable>
       </View>}
+      {workflow?.visibility === "shared" && <Text style={{ color: colors.foregroundMuted }}>
+        Hosts using this Redis prefix can see the inputs and results and resume this run.
+      </Text>}
       {workflow?.inputSchema ? fields.length > 0 && <InputFrame key={workflow.id} schema={workflow.inputSchema} colors={colors} draft={inputDraft}
         onChange={(name, value) => setInputDraft((previous) => ({ ...previous, [name]: value }))} /> : fields.map((field) => {
         const { name, label, required } = field;
@@ -118,7 +121,7 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
       {inputError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{inputError}</Text>}
       {(workflow?.steps ?? workflows.data)?.map((entry) => {
         const step = "kind" in entry ? entry : undefined;
-        const title = entry.title || (step ? stepTypes[step.kind].label : entry.id);
+        const title = (entry.title || (step ? stepTypes[step.kind].label : entry.id)) + ("visibility" in entry && entry.visibility === "shared" ? " · Shared" : "");
         const waitsForTurn = workflow && waitsForTurnOnEntry(workflow, step);
         const label = step ? waitsForTurn ? "Wait for turn" : running ? "Observe turn" : "Run now" : "Choose step";
         const blocked = disabled || Boolean(step && (missing || inputError));

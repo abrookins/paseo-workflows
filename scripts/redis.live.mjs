@@ -1,0 +1,319 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createClient } from "redis";
+import { RedisBackend } from "../server/redis-store.ts";
+import { Store } from "../server/store.ts";
+import { WorkspaceStore } from "../server/workspace-store.ts";
+import { Runner } from "../server/runner.ts";
+import { arrangeWorkflow } from "../shared/authoring.ts";
+import { runOptionsSchema } from "../shared/run.ts";
+import { exampleWorkflow } from "../shared/workflow.ts";
+
+const url = process.env.WORKFLOWS_TEST_REDIS_URL;
+if (!url) throw new Error("Set WORKFLOWS_TEST_REDIS_URL to a Redis you can write test keys to, such as redis://127.0.0.1:6390.");
+
+/** A key prefix of this test's own, deleted when the test ends. */
+function isolatedPrefix(t) {
+  const prefix = `paseo-workflows-test:${randomUUID()}:`;
+  t.after(async () => {
+    const client = createClient({ url });
+    await client.connect();
+    for await (const keys of client.scanIterator({ MATCH: `${prefix}*`, COUNT: 500 })) {
+      if (keys.length) await client.del(keys);
+    }
+    await client.close();
+  });
+  return prefix;
+}
+
+async function open(t, prefix, options = {}) {
+  const backend = new RedisBackend({ url, prefix, hostId: "host-a", log: () => {}, ...options });
+  await backend.open();
+  t.after(() => backend.close());
+  return backend;
+}
+
+async function until(check, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail("Timed out waiting for the change to arrive.");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+test("keeps saved workflows and their versions across restarts", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const first = await open(t, prefix);
+  const store = new Store(first);
+  const workflow = store.saveDefinition(exampleWorkflow(), null);
+  store.saveDefinition({ ...workflow, title: "Renamed experiment" }, workflow);
+  await first.close();
+
+  const reopened = new Store(await open(t, prefix));
+  assert.equal(reopened.definition(workflow.id).workflow.title, "Renamed experiment");
+  assert.deepEqual(reopened.workflowVersions(workflow.id).versions.map(({ version, title }) => [version, title]),
+    [[2, "Renamed experiment"], [1, workflow.title]]);
+});
+
+test("shares saved workflows between hosts on the same prefix", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = new Store(await open(t, prefix, { hostId: "host-a" }));
+  const b = new Store(await open(t, prefix, { hostId: "host-b" }));
+  assert.deepEqual(b.definitions(() => []), []);
+
+  const saved = a.saveDefinition(exampleWorkflow(), null);
+  await until(() => b.definitions(() => []).some(({ id }) => id === saved.id));
+
+  const { revision } = b.definition(saved.id);
+  b.updateDefinition({ ...saved, title: "Edited on host B" }, revision);
+  await until(() => a.definition(saved.id).workflow.title === "Edited on host B");
+  assert.equal(a.workflowVersions(saved.id).versions.length, 2);
+});
+
+test("keeps each host's runs apart and shares run history", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const run = `run-${"a".repeat(64)}.json`;
+  const archive = `history-${"b".repeat(64)}-${"c".repeat(64)}.json`;
+  const hostA = await open(t, prefix, { hostId: "host-a" });
+  const hostB = await open(t, prefix, { hostId: "host-b" });
+  hostA.write(run, { marker: "host-a run" });
+  hostA.write(archive, { marker: "shared archive" });
+  await hostA.flush();
+
+  await until(() => hostB.list().includes(archive));
+  assert.equal(hostB.list().includes(run), false);
+  assert.equal(hostB.read(run), undefined);
+
+  const hostAAgain = await open(t, prefix, { hostId: "host-a" });
+  assert.deepEqual(hostAAgain.read(run), { marker: "host-a run" });
+  assert.deepEqual(hostAAgain.read(archive), { marker: "shared archive" });
+});
+
+function workflow(visibility = "shared") {
+  return arrangeWorkflow({
+    id: "report", title: "Weekly report", visibility, defaultRetries: 1,
+    steps: [
+      { id: "start", kind: "start", title: "Start", next: "research" },
+      { id: "research", kind: "agent", title: "Research", mode: "send", input: "Find facts.", outputs: ["summary"], next: "check" },
+      { id: "check", kind: "checkpoint", title: "Sign off", message: "Use {{step.research.summary}}?", approved: "write", declined: "end" },
+      { id: "write", kind: "agent", title: "Write", mode: "send", input: "Report on {{step.research.summary}}.", next: "end" },
+      { id: "end", kind: "end", title: "End" },
+    ],
+  });
+}
+
+async function host(t, prefix, agentId, leaseMs = 30000, judge = {}) {
+  const directory = mkdtempSync(join(tmpdir(), "workflows-host-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const backend = await open(t, prefix, { hostId: agentId, leaseMs });
+  const store = new WorkspaceStore(new Store(directory), backend);
+  const runner = new Runner(store, judge);
+  t.after(() => { runner.close(); store.close(); });
+  const messages = [];
+  let latest;
+  const agent = {
+    async snapshot() { return { turnId: null, blocked: false, title: agentId }; },
+    async send(text, id) { messages.push({ text, id }); },
+    async latestTurn() { return latest; },
+  };
+  return {
+    runner, store, backend, messages, agent, directory,
+    start(w) { return runner.start(w, runOptionsSchema.parse({ workflowId: w.id, agentId }), agent); },
+    async complete(text = '```json\n{"summary":"Four ships"}\n```') {
+      const id = randomUUID();
+      latest = { id, items: [
+        { type: "user_message", text: messages.at(-1).text, clientMessageId: messages.at(-1).id },
+        { type: "assistant_message", text },
+      ] };
+      await runner.turnEnded(agentId, id, "completed", agent);
+      return runner.get(agentId);
+    },
+    resume(run, confirmRetry = false) {
+      return runner.resume({ agentId, runId: run.id, workflowId: run.workflowId, revision: run.shared.revision, confirmRetry }, agent);
+    },
+    approve(run) {
+      return runner.answerCheckpoint({ agentId, runId: run.id, checkpointId: run.checkpoint.id,
+        choice: "approved", response: "Looks good" }, agent, "paseo-client");
+    },
+  };
+}
+
+test("private files, versions, results and history never enter Redis even on an empty prefix", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const w = a.store.saveDefinition(workflow("private"), null);
+  a.store.saveDefinition({ ...w, title: "Confidential" }, w);
+  await a.start(w);
+  const run = await a.complete();
+  a.store.archive(run);
+  await a.backend.flush();
+  const b = await host(t, prefix, "b");
+  assert.deepEqual(b.store.definitions(() => []), []);
+  assert.equal(new Store(a.directory).get("a").results.research.summary, "Four ships");
+  assert.equal(a.store.local.workflowVersions(w.id).versions.length, 2);
+  assert.throws(() => a.store.saveDefinition(workflow(), w), /visibility/);
+  const client = createClient({ url });
+  await client.connect();
+  try {
+    for await (const keys of client.scanIterator({ MATCH: prefix + "*" })) assert.equal(keys.length, 0);
+  } finally { await client.close(); }
+});
+
+test("a shared checkpoint moves to a fresh host without skipping approval or replaying finished steps", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const w = a.store.saveDefinition(workflow(), null);
+  await a.backend.flush();
+  const b = await host(t, prefix, "b");
+  assert.equal(b.store.definitions(() => [])[0].visibility, "shared");
+  const start = await a.start(w);
+  assert.equal(await a.backend.leased(start.id), true);
+  await assert.rejects(b.resume(start, true), /changed|lease/);
+  assert.equal(b.messages.length, 0);
+  const waiting = await a.complete();
+  assert.equal(await a.backend.leased(start.id), false);
+  await until(() => b.backend.read(`shared-${start.id}.json`)?.status === "awaiting-input");
+  assert.equal((await b.store.listShared(w.id))[0].available, true);
+  const moved = await b.resume(waiting);
+  assert.equal(moved.id, start.id);
+  assert.equal(moved.checkpoint.id, waiting.checkpoint.id);
+  assert.equal(moved.checkpoint.message, "Use Four ships?");
+  assert.equal(b.messages.length, 0);
+  await assert.rejects(a.approve(waiting), /waiting|changed|lease/);
+  assert.equal(a.messages.length, 1);
+  const writing = await b.approve(moved);
+  assert.match(b.messages[0].text, /Report on Four ships/);
+  assert.equal(writing.approvalReceipts.check.choice, "approved");
+  const done = await b.complete("Written.");
+  assert.equal(done.status, "completed");
+  assert.equal(await b.backend.leased(start.id), false);
+  assert.equal(b.store.catalog(w.id).history(w.id).runs.length, 1);
+  assert.equal(b.store.catalog(w.id).historyLog(w.id, "b", done.id).status, "completed");
+  await assert.rejects(a.resume(done, true), /changed/);
+});
+
+test("lease expiry enables only one confirmed retry and fences late results from the old host", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a", 250);
+  const b = await host(t, prefix, "b");
+  const c = await host(t, prefix, "c");
+  const w = a.store.saveDefinition(workflow(), null);
+  await a.start(w);
+  const writing = await a.approve(await a.complete());
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.equal(await a.backend.leased(writing.id), true, "active workers renew leases");
+  a.store.close();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await assert.rejects(b.resume(writing), /unfinished/);
+  const claims = await Promise.allSettled([b.resume(writing, true), c.resume(writing, true)]);
+  assert.equal(claims.filter((claim) => claim.status === "fulfilled").length, 1);
+  assert.equal(b.messages.length + c.messages.length, 1);
+  const winner = b.messages.length ? b : c;
+  assert.match(winner.messages[0].text, /Report on Four ships/);
+  await assert.rejects(a.complete("Late answer"), /lease|changed/);
+  await assert.rejects(a.store.sync(writing), /lease|changed/);
+  assert.equal(JSON.parse(await a.backend.snapshot(writing.id)).agentId, winner === b ? "b" : "c");
+  const done = await winner.complete("Finished.");
+  assert.equal(done.status, "completed");
+  assert.equal(done.approvalReceipts.check.choice, "approved");
+  assert.equal(done.events.filter(({ text }) => text === "Agent turn completed.").length, 2);
+});
+
+test("an intentional handoff releases after the current step and preserves the pinned definition", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const w = workflow();
+  w.steps.find((step) => step.id === "research").next = "write";
+  w.steps = w.steps.filter((step) => step.id !== "check");
+  a.store.saveDefinition(w, null);
+  const start = await a.start(w);
+  assert.equal(start.handoff, "available");
+  await a.runner.handoff({ agentId: "a", runId: start.id, requested: true });
+  assert.equal(await a.backend.leased(start.id), true);
+  const released = await a.complete();
+  assert.equal(released.handoff, "released");
+  assert.equal(a.messages.length, 1);
+  assert.equal(await a.backend.leased(start.id), false);
+  const changed = structuredClone(w);
+  changed.steps.find((step) => step.id === "write").input = "New instructions.";
+  a.store.saveDefinition(changed, w);
+  const writing = await b.resume(released);
+  assert.equal(writing.stepId, "write");
+  assert.match(b.messages[0].text, /Report on Four ships/);
+  assert.equal((await b.complete("Ready.")).status, "completed");
+});
+
+test("closing the agent pauses a shared run while Stop permanently ends it", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const w = a.store.saveDefinition(workflow(), null);
+  const start = await a.start(w);
+  a.runner.agentUnavailable("a");
+  await a.store.sync(start);
+  const paused = a.runner.get("a");
+  assert.equal(paused.status, "paused");
+  await b.resume(paused, true);
+  assert.equal(b.messages.length, 1);
+  const stopped = b.runner.stop("b", start.id);
+  await b.store.sync(stopped);
+  assert.deepEqual(await b.store.listShared(w.id), []);
+  await assert.rejects(a.resume(stopped, true), /changed/);
+});
+
+test("a restarted host can judge saved evidence without the original agent or conversation", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const w = a.store.saveDefinition({ ...exampleWorkflow(), visibility: "shared" }, null);
+  const start = await a.start(w);
+  await a.runner.handoff({ agentId: "a", runId: start.id, requested: true });
+  const released = await a.complete("Measured 42 samples.");
+  a.runner.close();
+  a.store.close();
+  await a.backend.close();
+  let evidence;
+  const b = await host(t, prefix, "b", 30000, {
+    async decide(_decision, saved) { evidence = saved; return { outcomeId: "pass" }; },
+  });
+  const [entry] = await b.store.listShared(w.id);
+  assert.equal(entry.runId, released.id);
+  const done = await b.resume(released);
+  assert.match(evidence, /Measured 42 samples/);
+  assert.equal(done.status, "completed");
+  assert.equal(b.messages.length, 0);
+});
+
+test("existing Redis definitions stay shared and can be edited without uploading local workflows", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const backend = await open(t, prefix);
+  const legacy = new Store(backend);
+  const w = legacy.saveDefinition(exampleWorkflow(), null);
+  await backend.flush();
+  const b = await host(t, prefix, "b");
+  const saved = b.store.catalog(w.id).definition(w.id).workflow;
+  assert.equal(saved.visibility, "shared");
+  assert.equal(b.store.saveDefinition({ ...saved, title: "Updated shared workflow" }, saved).visibility, "shared");
+  assert.equal(b.store.catalog(w.id).workflowVersions(w.id).versions.length, 2);
+});
+
+test("two hosts saving from the same catalog cannot silently overwrite one another", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  a.store.saveDefinition({ ...workflow(), id: "one" }, null);
+  b.store.saveDefinition({ ...workflow(), id: "two" }, null);
+  const results = await Promise.allSettled([a.backend.flush(), b.backend.flush()]);
+  assert.equal(results.filter(({ status }) => status === "fulfilled").length, 1);
+  const rejected = results.find(({ status }) => status === "rejected");
+  assert.match(rejected.reason.message, /changed/);
+  const [winner, loser, missing] = results[0].status === "fulfilled" ? [a, b, "two"] : [b, a, "one"];
+  assert.deepEqual(loser.store.definitions(() => []), winner.store.definitions(() => []));
+  loser.store.saveDefinition({ ...workflow(), id: missing }, null);
+  await loser.backend.flush();
+  await until(() => winner.store.definitions(() => []).length === 2);
+});

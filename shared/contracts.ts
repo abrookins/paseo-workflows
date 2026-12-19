@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { checkpointReplySchema, historyLogSchema, historyPageSchema, pendingRunsInput, pendingRunsSchema, retryDecisionSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
+import { handoffInput, resumeInput, sharedRunInfoSchema, checkpointReplySchema, historyLogSchema, historyPageSchema, pendingRunsInput, pendingRunsSchema, retryDecisionSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
 import { workflowSchema } from "./workflow.ts";
 import { versionNumber, workflowRevision, workflowVersionSchema, workflowVersionsSchema } from "./versions.ts";
 
@@ -69,4 +69,14 @@ export const reviewDecision = defineRpc({
   name: "history.review",
   input: getRunLog.input.extend({ eventId: z.string().uuid(), prompt: z.string().trim().min(1).max(20000).optional() }),
   output: z.object({ text: z.string(), confidence: z.number().optional() }),
+});
+
+export const listSharedRuns = defineRpc({
+  name: "runs.shared", input: versionTarget, output: z.array(sharedRunInfoSchema),
+});
+export const resumeRun = defineRpc({
+  name: "runs.resume", input: resumeInput, output: runSummarySchema,
+});
+export const requestHandoff = defineRpc({
+  name: "runs.handoff", input: handoffInput, output: runSummarySchema,
 });

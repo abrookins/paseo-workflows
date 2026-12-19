@@ -15,7 +15,7 @@ const descriptions: Record<StepKind, string> = {
   end: "Complete the workflow.",
 };
 
-export function Inspector({ workflow, step, update, connect, add, newId, remove, defaults, rename, setInputs, schemaText, schemaError, editInputSchema,
+export function Inspector({ workflow, step, update, connect, add, newId, remove, defaults, rename, visibility, setInputs, schemaText, schemaError, editInputSchema,
   stepSchemaDraft, editStepSchema, close, children }: {
   workflow: Workflow;
   step?: Step;
@@ -25,6 +25,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
   newId: () => string;
   remove: (id: string) => void;
   defaults: (count: number, group?: HTMLElement) => void;
+  visibility?: (value: "private" | "shared") => void;
   rename: (title: string, group?: HTMLElement) => void;
   setInputs: (inputs: NonNullable<Workflow["inputs"]>, group?: HTMLElement) => void;
   schemaText: string;
@@ -42,6 +43,15 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
     </div>
     <div className="section">
       <label className="field">Name<input value={workflow.title} maxLength={100} onChange={(e) => rename(e.target.value, e.currentTarget)} /></label>
+      {visibility && <label className="field">Visibility
+        <select value={workflow.visibility ?? "private"} onChange={(e) => visibility(e.target.value === "shared" ? "shared" : "private")}>
+          <option value="private">Private · This host only</option>
+          <option value="shared">Shared · Redis</option>
+        </select>
+      </label>}
+      <p className="help">{workflow.visibility === "shared"
+        ? "Hosts using this Redis prefix can see the workflow, inputs, results and history, and resume runs."
+        : "Private workflows and their runs stay on this host."}</p>
       <label className="field">Default retries<input type="number" min={0} max={100} value={workflow.defaultRetries}
         onChange={(e) => defaults(readCount(e.target.value) ?? 0, e.currentTarget)} /></label>
       <p className="help">This limit applies to Agent output validation and to Retry steps that inherit the default.</p>
