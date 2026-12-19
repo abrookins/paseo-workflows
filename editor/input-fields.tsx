@@ -27,7 +27,7 @@ export function InputFields({ fields, draft, onChange, maxLength = 48000 }: {
       onChange(name, utc && text ? `${text}${text.split("T").at(-1)?.length === 5 ? ":00" : ""}Z` : text);
     };
     return <div key={name} className="field">
-      <label htmlFor={controlId}>{label}</label>
+      <label htmlFor={controlId}>{label}{required && <span className="help"> (required)</span>}</label>
       {options ? <select {...props} onChange={change}>
         <option value="">Choose…</option>
         {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}

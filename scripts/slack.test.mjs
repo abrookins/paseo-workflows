@@ -410,6 +410,26 @@ test("answering in Paseo closes the Slack messages", async (t) => {
   assert.ok(updates.every(({ args }) => /Approved in Paseo/.test(args.blocks) && !/workflows_approve/.test(args.blocks)));
 });
 
+test("resuming a paused vote only reopens the outstanding approval", async (t) => {
+  const { api, approvals, store, runner, start, agent } = fixture(t, { workflow: release({ requireEveryone: true }) });
+  const run = await start();
+  await approvals.idle();
+  const [ada, bob] = api.named("chat.postMessage");
+  api.click(ada, "workflows_approve", "U-ADA");
+  await approvals.idle();
+  const paused = runner.stop(agentId, run.id);
+  await approvals.idle();
+  await runner.resume({ agentId, workflowId: run.workflowId, runId: run.id, revision: paused.events.at(-1).id }, agent);
+  await approvals.idle();
+  assert.deepEqual(api.named("chat.postMessage").map(({ args }) => args.channel), ["U-ADA", "U-BOB", "U-BOB"]);
+  api.click(bob, "workflows_approve", "U-BOB");
+  await approvals.idle();
+  assert.equal(store.get(agentId).status, "awaiting-input");
+  api.click(api.named("chat.postMessage")[2], "workflows_approve", "U-BOB");
+  await approvals.idle();
+  assert.equal(store.get(agentId).status, "completed");
+});
+
 test("a stale Slack button reports that the approval is closed", async (t) => {
   const { api, approvals, store, runner, start } = fixture(t);
   const run = await start();
@@ -420,7 +440,7 @@ test("a stale Slack button reports that the approval is closed", async (t) => {
   api.click(api.named("chat.postMessage")[0], "workflows_approve", "U-ADA");
   await approvals.idle();
 
-  assert.equal(store.get(agentId).status, "stopped");
+  assert.equal(store.get(agentId).status, "paused");
   assert.equal(updates, 2);
   assert.match(api.named("chat.update").at(-1).args.blocks, /no longer waiting/);
 });

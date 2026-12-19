@@ -409,6 +409,88 @@ test("edits workflow and checkpoint schemas and submits their typed inputs", { t
   assert.deepEqual(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "agent").outputSchema), outputSchema);
 });
 
+test("keeps the run action visible and separates pause, resume and confirmed cancellation", { timeout: 20000 }, async (t) => {
+  const workflow = createWorkflow("long-form", "Review changes");
+  workflow.inputs = Array.from({ length: 10 }, (_, index) => ({ name: "field" + index, label: "Question " + index, required: !index }));
+  workflow.steps[1].input = "Read the report. ".repeat(600);
+  workflow.steps[2].prompt = "Check the report.";
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 960, height: 550 } });
+  page.setDefaultTimeout(3500);
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="position:fixed;inset:0;width:100%;height:100%;border:0"></iframe>
+    <script>
+      const workflow = ${JSON.stringify(workflow)};
+      const revision = crypto.randomUUID();
+      let run = null;
+      window.actions = [];
+      window.addEventListener("message", ({data, source}) => {
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.load", workflow });
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "writer", label: "Reviewer" }] });
+        if (!["run.get", "run.start", "run.stop", "run.resume"].includes(data.type)) return;
+        if (data.type !== "run.get") actions.push(data.type);
+        if (data.type === "run.start") run = { id: crypto.randomUUID(), agentId: "writer", workflowId: workflow.id,
+          title: workflow.title, stepId: "agent", retries: {}, status: "waiting", events: [{id: revision, text: "Working", time: new Date().toISOString()}] };
+        if (data.type === "run.stop") {
+          run.status = data.cancelAt === revision ? "canceled" : "paused";
+          run.resume = run.status === "paused" ? { revision, step: "Work the task", retry: true, observe: false } : undefined;
+        }
+        if (data.type === "run.resume" && data.confirmRetry && data.revision === revision) {
+          run.status = "waiting";
+          delete run.resume;
+        }
+        reply({ type: "run.result", agentId: "writer", action: data.type !== "run.get", run });
+      });
+    </script>` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  const button = (name) => frame.getByRole("button", { name, exact: true });
+  const visible = async (name) => {
+    await button(name).waitFor();
+    const box = await button(name).boundingBox();
+    assert(box.y >= 0 && box.y + box.height <= page.viewportSize().height && box.x + box.width <= page.viewportSize().width, name);
+  };
+  await button("Preview").click();
+  await button("Start preview").click();
+  await visible("Simulate reply");
+  await frame.locator(".step-card.agent.selected").waitFor();
+  await button("Simulate reply").click();
+  await button("Fail → Continue the task").click();
+  await frame.getByText(/Retry 1 of/).waitFor();
+  await button("Back").click();
+  await button("Pass → End").click();
+  await frame.getByText("Preview finished").waitFor();
+  assert.deepEqual(await page.evaluate(() => actions), []);
+  await button("Run").click();
+  await frame.getByText("Fill in the required inputs to start.").waitFor();
+  await visible("Start workflow");
+  await page.setViewportSize({ width: 390, height: 650 });
+  await visible("Start workflow");
+  await frame.getByLabel("Question 0").fill("Report");
+  await frame.getByLabel("Question 9").fill("Notes");
+  await visible("Start workflow");
+  await button("Start workflow").click();
+  await visible("Pause workflow");
+  await button("Pause workflow").click();
+  await visible("Resume workflow");
+  assert(await button("Resume workflow").isDisabled());
+  await frame.getByRole("checkbox", { name: /partial work/ }).check();
+  await button("Resume workflow").click();
+  await button("Cancel run").click();
+  await button("Go back").click();
+  await button("Cancel run").click();
+  await visible("Confirm cancellation");
+  await button("Confirm cancellation").click();
+  await frame.getByText("canceled", { exact: true }).waitFor();
+  assert.equal(await button("Resume workflow").count(), 0);
+  assert.deepEqual(await page.evaluate(() => actions), ["run.start", "run.stop", "run.resume", "run.stop"]);
+});
+
 test("labels live run events with their step titles", { timeout: 15000 }, async (t) => {
   const workflow = createWorkflow("live-log", "Live log");
   const time = "2026-12-14T12:00:00Z";
@@ -657,9 +739,9 @@ test("arranges the graph and previews a checkpoint without running an agent", { 
   assert(byId.get("retry").y > byId.get("decision").y);
   await page.getByRole("button", { name: "Preview", exact: true }).click();
   await page.getByRole("button", { name: "Start preview", exact: true }).click();
-  await page.getByRole("button", { name: "End agent turn", exact: true }).click();
-  await page.getByRole("button", { name: "Pass", exact: true }).click();
-  await page.getByRole("button", { name: "Decline", exact: true }).click();
+  await page.getByRole("button", { name: "Simulate reply", exact: true }).click();
+  await page.getByRole("button", { name: /^Pass →/ }).click();
+  await page.getByRole("button", { name: /^Decline →/ }).click();
   await page.getByText("Checkpoint declined.", { exact: true }).waitFor();
   await page.getByText("Workflow complete.", { exact: true }).waitFor();
 });
@@ -857,8 +939,8 @@ test("adds a For each step, chooses its list and previews the repeated steps", {
   assert.equal(await page.getByRole("list", { name: "Preflight results" }).count(), 0);
   await page.getByRole("button", { name: "Start preview", exact: true }).click();
   await page.getByText("For each · one simulated item.", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "End agent turn", exact: true }).click();
-  await page.getByRole("button", { name: "Pass", exact: true }).click();
+  await page.getByRole("button", { name: "Simulate reply", exact: true }).click();
+  await page.getByRole("button", { name: /^Pass →/ }).click();
   await page.getByText("For each · finished the list.", { exact: true }).waitFor();
   await page.getByText("Workflow complete.", { exact: true }).waitFor();
   assert.deepEqual(errors, []);

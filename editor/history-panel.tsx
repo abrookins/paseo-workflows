@@ -11,7 +11,7 @@ type Page = z.output<typeof historyPageSchema>;
 type Log = z.output<typeof historyLogSchema>;
 const send = (message: object) => window.parent.postMessage(message, "*");
 
-export function HistoryPanel() {
+export function HistoryPanel({ openRun }: { openRun: (agentId: string) => void }) {
   const [page, setPage] = useState<Page | null>(null);
   const [selectedId, setSelectedId] = useState<string>();
   const [loading, setLoading] = useState(true);
@@ -104,6 +104,9 @@ export function HistoryPanel() {
           onClick={() => loadPage(page.nextCursor ?? undefined)}>Load older runs</button>}
       </div>
       <article className="history-log" aria-label="Run timeline">
+        {status === "paused" && (selected.current
+          ? <button type="button" className="button accent" onClick={() => openRun(selected.agentId)}>Open paused run</button>
+          : <p className="help">A newer run replaced this run on its agent. Only its history is available.</p>)}
         {logError && <p className="run-error" role="alert">{logError}</p>}
         {log && log.id === runId ? <EventLog key={runId} log={log} /> : !logError && <p className="help" role="status">Loading events…</p>}
       </article>

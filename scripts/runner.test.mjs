@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { exampleWorkflow } from "../shared/workflow.ts";
-import { agentLocation, agentOptionLabel, runOptionsSchema } from "../shared/run.ts";
+import { agentLocation, agentOptionLabel, runOptionsSchema, resumeAction } from "../shared/run.ts";
 import { deleteWorkflow, restoreWorkflowVersion } from "../shared/contracts.ts";
 import { evidence } from "../server/evidence.ts";
 import { Runner } from "../server/runner.ts";
@@ -56,6 +56,93 @@ function fixture(t, overrides = {}) {
     },
   };
 }
+
+test("stop interrupts only the matching turn and resume repeats the saved assignment once", async (t) => {
+  const f = fixture(t);
+  const first = await f.start();
+  await f.complete("initial", "Plan only");
+  f.record("working", "");
+  f.activate("working");
+  const interrupted = [];
+  f.agent.interrupt = async (id) => { interrupted.push(id); f.activate(null); };
+  const stopped = f.runner.stop(agentId, first.id);
+  await f.runner.stopWork(stopped, f.agent);
+  assert.deepEqual(interrupted, ["working"]);
+  const request = { agentId, workflowId: first.workflowId, runId: first.id, revision: resumeAction(stopped).revision };
+  await assert.rejects(f.runner.resume(request, f.agent), /unfinished/);
+  const retry = { ...request, confirmRetry: true };
+  const results = await Promise.allSettled([f.runner.resume(retry, f.agent), f.runner.resume(retry, f.agent)]);
+  assert.equal(results.filter(({ status }) => status === "fulfilled").length, 1);
+  assert.equal(f.runner.get(agentId).id, first.id);
+  assert.equal(f.messages.length, 3);
+  assert.equal(f.messages[2].text, f.messages[1].text);
+  assert.notEqual(f.messages[2].id, f.messages[1].id);
+  f.record("other", "", { id: "unrelated", text: "Other work" });
+  f.activate("other");
+  await assert.rejects(f.runner.stopWork(f.runner.stop(agentId, first.id), f.agent), /Could not match/);
+  assert.deepEqual(interrupted, ["working"]);
+  await assert.rejects(f.runner.resume(retry, f.agent), /no longer available/);
+});
+
+test("pause withdraws a queued prompt without interrupting other work", async (t) => {
+  const f = fixture(t);
+  const first = await f.start();
+  f.activate("other");
+  f.agent.withdraw = async (id) => { assert.equal(id, f.messages[0].id); return "withdrawn"; };
+  f.agent.interrupt = async () => assert.fail("Interrupted the wrong turn");
+  await f.runner.stopWork(f.runner.stop(agentId, first.id), f.agent);
+  assert.equal(f.runner.get(agentId).status, "paused");
+});
+
+test("legacy stopped runs resume from the saved step, and cancel permanently closes a paused run", async (t) => {
+  const f = fixture(t);
+  const original = await f.start();
+  const legacy = f.runner.stop(agentId, original.id);
+  const token = legacy.events.at(-1).id;
+  delete legacy.localPrompt;
+  legacy.status = "stopped";
+  f.store.put(legacy);
+  assert.equal(f.runner.get(agentId).status, "paused");
+  const input = { agentId, workflowId: original.workflowId, runId: original.id, revision: token, confirmRetry: true };
+  await f.runner.resume(input, f.agent);
+  assert.equal(f.messages[1].text, f.messages[0].text);
+  assert.throws(() => f.runner.stop(agentId, original.id, token), /changed/);
+  const paused = f.runner.stop(agentId, original.id);
+  const revision = paused.events.at(-1).id;
+  const canceled = f.runner.stop(agentId, original.id, revision);
+  assert.equal(canceled.status, "canceled");
+  assert.equal(resumeAction(canceled), undefined);
+  assert.equal(f.store.history(original.workflowId).runs[0].status, "canceled");
+  await assert.rejects(f.runner.resume({ ...input, revision }, f.agent), /no longer available/);
+});
+
+test("resume a stopped observer without dispatching the configured prompt", async (t) => {
+  const f = fixture(t);
+  const first = await f.start({ silent: true });
+  const stopped = f.runner.stop(agentId, first.id);
+  const action = resumeAction(stopped);
+  assert.equal(action.observe, true);
+  const resumed = await f.runner.resume({ agentId, workflowId: first.workflowId, runId: first.id, revision: action.revision, observe: true }, f.agent);
+  assert.equal(resumed.status, "waiting");
+  assert.equal(f.messages.length, 0);
+  assert.equal((await f.complete("observation", "MEASURED_RESULT")).status, "completed");
+});
+
+test("stop and resume at a checkpoint keeps it unanswered and invalidates old buttons", async (t) => {
+  const f = fixture(t);
+  f.workflow.steps.push({ id: "approve", kind: "checkpoint", title: "Approve", position: { x: 900, y: 0 },
+    message: "Publish?", approved: "end", declined: "end" });
+  f.workflow.steps.find(({ kind }) => kind === "start").next = "approve";
+  const first = await f.start();
+  const stopped = f.runner.stop(agentId, first.id);
+  const action = resumeAction(stopped);
+  assert.equal(action.retry, false);
+  const resumed = await f.runner.resume({ agentId, workflowId: first.workflowId, runId: first.id, revision: action.revision }, f.agent);
+  assert.equal(resumed.status, "awaiting-input");
+  assert.notEqual(resumed.checkpoint.id, first.checkpoint.id);
+  assert.equal(resumed.checkpoint.message, "Publish?");
+  assert.equal(f.messages.length, 0);
+});
 
 test("judges a completed turn, retries with corrections, and stops on Pass", async (t) => {
   const f = fixture(t);
@@ -287,7 +374,7 @@ test("retries only the failed delegate and stops owned children on request", asy
   await f.runner.stopDelegates(stopped, f.agent);
   assert.deepEqual(f.stops, [f.launches[2].agentId]);
   await f.finish(f.launches[2], "Tests passed");
-  assert.equal(f.runner.get(agentId).status, "stopped");
+  assert.equal(f.runner.get(agentId).status, "paused");
   assert.equal(f.messages.length, 1);
 });
 

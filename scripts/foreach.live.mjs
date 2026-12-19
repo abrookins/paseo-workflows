@@ -80,8 +80,8 @@ test("Paseo runs two items in parallel with real child agents, then asks for one
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await page.getByRole("button", { name: "Choose Patch in parallel", exact: true }).click();
   await page.getByRole("textbox", { name: "Services" }).fill("api\nbilling");
-  await page.getByRole("button", { name: "Start at Start · Run now", exact: true }).click();
-  await page.getByRole("button", { name: "Stop workflow", exact: true }).waitFor().catch(async (error) => {
+  await page.getByRole("button", { name: "Start workflow", exact: true }).click();
+  await page.getByRole("button", { name: "Pause workflow", exact: true }).waitFor().catch(async (error) => {
     t.diagnostic((await page.locator("body").innerText()).slice(-1600));
     throw error;
   });
@@ -115,7 +115,7 @@ test("Paseo runs two items in parallel with real child agents, then asks for one
 
   const approve = page.getByRole("button", { name: "Approve and continue", exact: true });
   await page.goto(session.href);
-  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
+  await page.getByRole("button", { name: "Workflow controls", exact: true }).click();
   await page.getByText("Merge api from fix-api? (completed)", { exact: true }).waitFor();
   await shot("live-parallel-approval");
   await approve.click();

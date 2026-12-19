@@ -21,6 +21,7 @@ function App() {
   const { workflow, schemaDraft } = history.current;
   const [list, setList] = useState<Workflow[]>(loadStandalone);
   const [selected, setSelected] = useState<string | null>("decision");
+  const [previewStep, setPreviewStep] = useState<string | null>(null);
   const [mode, setMode] = useState<"step" | "settings" | "preview" | "run" | "history" | "versions" | "closed">("step");
   const [restoring, setRestoring] = useState(false);
   const [save, setSave] = useState<"ready" | "saved" | "error">("ready");
@@ -135,7 +136,7 @@ function App() {
     dispatchEdit({ type });
     clearError();
   }, [clearError]);
-  const canEdit = ready && deletion === "idle" && !restoring && mode !== "versions" && mode !== "history";
+  const canEdit = ready && deletion === "idle" && !restoring && mode !== "versions" && mode !== "history" && mode !== "preview" && mode !== "run";
   const canUndo = canEdit && history.undo.length > 0;
   const canRedo = canEdit && history.redo.length > 0;
   useEffect(() => {
@@ -333,10 +334,10 @@ function App() {
           <option value="new">+ New workflow</option>
         </select>}
         <button className="button" type="button" disabled={!ready || restoring}
-          onClick={() => setMode(mode === "preview" ? "step" : "preview")}><span aria-hidden>▷</span> Preview</button>
+          aria-pressed={mode === "preview"} onClick={() => setMode(mode === "preview" ? "step" : "preview")}><span aria-hidden>▷</span> Preview</button>
         <button className="button accent" type="button" disabled={!ready || saving || mode === "versions"} onClick={saveWorkflow}>Save workflow</button>
         {embedded && <button className="button" type="button" disabled={!ready || restoring}
-          onClick={() => setMode(mode === "run" ? "step" : "run")}>Run</button>}
+          aria-pressed={mode === "run"} onClick={() => setMode(mode === "run" ? "step" : "run")}>Run</button>}
         {embedded && <button className="button" type="button" disabled={!ready || savedTitle === null || restoring}
           aria-pressed={mode === "history"} onClick={() => setMode(mode === "history" ? "step" : "history")}>History</button>}
         {embedded && <button className="button" type="button" disabled={!ready || savedTitle === null || saving || restoring}
@@ -354,9 +355,9 @@ function App() {
         setRestoring(true);
         setNotice("");
         window.parent.postMessage({ type: "versions.restore", version, revision, confirmed: true }, "*");
-      }} /> : mode === "history" ? <HistoryPanel /> : <div className="workbench">
+      }} /> : mode === "history" ? <HistoryPanel openRun={(id) => { setPreferredAgent(id); setMode("run"); }} /> : <div className="workbench">
       <section className="canvas" aria-label="Workflow graph">
-        <div className="graph-tools">
+        {canEdit && <div className="graph-tools">
           <div className="tools-buttons">
             <details className="add-menu">
               <summary className="button"><span aria-hidden>+</span> Add step</summary>
@@ -370,15 +371,15 @@ function App() {
             <button className="button" type="button" disabled={!ready} onClick={autoArrange}>Auto-arrange</button>
             <button className="button" type="button" onClick={() => setMode(mode === "settings" ? "closed" : "settings")}>Workflow settings</button>
           </div>
-        </div>
-        {ready && <Graph key={`${workflow.id}/${arrangement}`} workflow={workflow} selected={mode === "step" ? selected : null}
-          select={select} edit={change} connect={connect} subagentRun={mode === "run" && run?.workflowId === workflow.id ? run : undefined} />}
+        </div>}
+        {ready && <Graph key={`${workflow.id}/${arrangement}`} workflow={workflow} selected={mode === "preview" ? previewStep : mode === "run" ? run?.stepId ?? null : mode === "step" ? selected : null}
+          select={mode === "preview" ? undefined : select} {...(canEdit ? { edit: change, connect } : {})} subagentRun={mode === "run" && run?.workflowId === workflow.id ? run : undefined} />}
         {!ready && <div className="loading" role="status">Loading workflow…</div>}
         <footer className="canvas-status">{workflow.steps.length} steps <span /> Default: {workflow.defaultRetries} retries</footer>
       </section>
-      {mode !== "closed" && ready && <aside className="inspector" aria-label={mode === "preview" ? "Preview run" : mode === "run" ? "Run workflow" : "Step inspector"}>
+      {mode !== "closed" && ready && <aside className={`inspector ${mode}-panel`} aria-label={mode === "preview" ? "Preview run" : mode === "run" ? "Run workflow" : "Step inspector"}>
         {mode === "preview"
-          ? <Preview workflow={workflow} close={() => setMode("step")} />
+          ? <Preview key={workflow.id} onStep={setPreviewStep} workflow={workflow} close={() => setMode("step")} />
           : mode === "run" ? <RunPanel workflow={workflow}
             saved={savedTitle !== null && !unsaved && !saving} preferredAgent={preferredAgent} close={() => setMode("step")} onRun={setRun} />
           : <Inspector workflow={workflow} step={mode === "step" ? workflow.steps.find(({ id }) => id === selected) : undefined}

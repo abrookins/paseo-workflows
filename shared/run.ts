@@ -11,7 +11,8 @@ export const runOptionsSchema = z.object({
   inputs: inputValues.default({}),
 });
 
-export const runStatusSchema = z.enum(["waiting", "judging", "awaiting-input", "completed", "exhausted", "paused", "stopped", "error"]);
+export const runStatusSchema = z.enum(["waiting", "judging", "awaiting-input", "completed", "exhausted", "paused", "stopped", "canceled", "error"])
+  .transform((status) => status === "stopped" ? "paused" as const : status);
 export const checkpointChoice = z.enum(["approved", "declined"]);
 export const runTargetSchema = z.object({
   agentId: z.string().min(1).max(128),
@@ -110,6 +111,7 @@ const storedCheckpointSchema = checkpointStateSchema.extend({
 });
 
 export const runSummarySchema = z.object({
+  resume: z.object({ revision: z.string().uuid(), step: z.string(), retry: z.boolean(), observe: z.boolean(), settings: z.string().optional() }).optional(),
   handoff: z.enum(["available", "requested", "released", "pausing"]).optional(),
   id: z.string(),
   workflowId: z.string(),
@@ -144,6 +146,8 @@ export const resumeInput = z.object({
 });
 
 export const storedRunSchema = runSummarySchema.extend({
+  // Preserve the exact pending assignment, including corrections, only in the local run file.
+  localPrompt: z.string().optional(),
   checkpoint: storedCheckpointSchema.nullable().optional(),
   agentTitle: z.string().optional(),
   workflow: workflowSchema,
@@ -174,6 +178,7 @@ export const storedRunSchema = runSummarySchema.extend({
 
 export const historyRunSchema = runSummarySchema.pick({ id: true, workflowId: true, agentId: true, status: true }).extend({
   agentTitle: z.string().optional(),
+  current: z.boolean().optional(),
   startedAt: z.string().nullable(),
   updatedAt: z.string().nullable(),
 });
@@ -192,7 +197,17 @@ export type RunSummary = z.output<typeof runSummarySchema>;
 export type StoredRun = z.output<typeof storedRunSchema>;
 export type RunEvent = z.output<typeof runEventSchema>;
 export const hasActiveDelegates = (run: StoredRun) => Object.values(run.delegates).some((task) => task.status === "running");
-export const needsRecovery = (run: StoredRun) => hasActiveDelegates(run) || (!run.checkpoint && run.handoff !== "released");
+export const needsRecovery = (run: StoredRun) => hasActiveDelegates(run) || (!run.checkpoint && !run.pendingDecision && run.handoff !== "released");
+export function resumeAction(run: StoredRun) {
+  if (run.status !== "paused" || run.handoff === "released" || (run.shared && !run.shared.cursor)) return;
+  const revision = run.shared?.revision ?? run.events.at(-1)?.id;
+  const step = run.workflow.steps.find(({ id }) => id === run.stepId);
+  if (!revision || !step) return;
+  const observe = run.shared ? Boolean(run.shared.recovery?.observed)
+    : !run.messageId && !run.localPrompt && !run.pendingDecision && (step.kind === "agent" || step.kind === "decision");
+  return { revision, step: step.title || step.id, observe,
+    retry: run.shared ? needsRecovery(run) : hasActiveDelegates(run) || (!observe && !run.checkpoint && !run.pendingDecision) };
+}
 export const isRunning = (status: RunSummary["status"]) => status === "waiting" || status === "judging" || status === "awaiting-input";
 export const canRetryDecision = (run: StoredRun) => (run.status === "error" || run.status === "paused")
   && run.pendingDecision?.stepId === run.stepId;

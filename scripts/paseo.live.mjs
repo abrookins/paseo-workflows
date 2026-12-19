@@ -127,16 +127,19 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await page.getByRole("heading", { name: "Run in this session", exact: true }).waitFor();
   await page.getByRole("button", { name: "Choose Synthetic retry integration", exact: true }).click();
-  await page.getByRole("button", { name: "Start at Check progress · Wait for turn", exact: true }).click();
+  await page.getByRole("button", { name: "Change starting step", exact: true }).click();
+  await page.getByRole("button", { name: "Start at Check progress", exact: true }).click();
+  await page.getByRole("button", { name: "Start workflow", exact: true }).click();
   await page.getByText("Observing the agent without sending instructions.", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "Stop workflow", exact: true }).click();
-  await page.getByText("Stopped by request.", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Pause workflow", exact: true }).click();
+  await page.getByText("Workflow paused", { exact: true }).waitFor();
   await page.setViewportSize({ width: 1500, height: 950 });
   await page.goto(session.href);
-  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
+  await page.getByRole("button", { name: "Resume workflow…", exact: true }).click();
+  await page.getByRole("button", { name: "Set up a new run", exact: true }).click();
   await page.getByRole("button", { name: "Choose Synthetic retry integration", exact: true }).click();
-  await page.getByRole("button", { name: "Start at Start · Run now", exact: true }).click();
-  await page.getByRole("button", { name: "Stop workflow", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Start workflow", exact: true }).click();
+  await page.getByRole("button", { name: "Pause workflow", exact: true }).waitFor();
   await page.close();
 
   const runFile = join(state, `run-${createHash("sha256").update(agent.agentId).digest("hex")}.json`);
@@ -151,7 +154,7 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   await page.goto(url);
   frame = editor();
   await frame.getByRole("button", { name: "Run", exact: true }).click();
-  await frame.getByText("Workflow complete.", { exact: true }).waitFor();
+  await frame.getByRole("status").filter({ hasText: "Workflow complete." }).waitFor();
   await frame.getByLabel("Start at").selectOption("end");
   await frame.getByRole("button", { name: "Start workflow", exact: true }).click();
   const second = await terminalRun(runFile, result.id);
@@ -177,7 +180,9 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   await page.goto(session.href);
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await page.getByRole("button", { name: "Choose Checkpoint recovery", exact: true }).click();
-  await page.getByRole("button", { name: "Start at Approve fixture · Run now", exact: true }).click();
+  await page.getByRole("button", { name: "Change starting step", exact: true }).click();
+  await page.getByRole("button", { name: "Start at Approve fixture", exact: true }).click();
+  await page.getByRole("button", { name: "Start workflow", exact: true }).click();
   const pending = await terminalRun(runFile, second.id);
   assert.equal(pending.status, "awaiting-input");
   assert.equal(JSON.parse(await remote("plugin", "reload", "workflows", "--json")).status, "running");

@@ -290,7 +290,7 @@ test("stops the running items when the run is stopped", async (t) => {
   assert.deepEqual(f.stops, f.launches.map((task) => task.agentId));
   await f.finish(f.launches[0], { branch: "late" });
   assert.equal(f.launches.length, 2);
-  assert.equal(f.runner.get(agentId).status, "stopped");
+  assert.equal(f.runner.get(agentId).status, "paused");
 });
 
 test("simulates a parallel loop followed by one approval per result", async () => {
