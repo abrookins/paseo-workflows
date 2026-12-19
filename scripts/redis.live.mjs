@@ -9,6 +9,7 @@ import { RedisBackend } from "../server/redis-store.ts";
 import { Store } from "../server/store.ts";
 import { WorkspaceStore } from "../server/workspace-store.ts";
 import { Runner } from "../server/runner.ts";
+import { ApprovalService } from "../server/approvals.ts";
 import { arrangeWorkflow } from "../shared/authoring.ts";
 import { runOptionsSchema } from "../shared/run.ts";
 import { exampleWorkflow } from "../shared/workflow.ts";
@@ -369,6 +370,58 @@ test("a shared checkpoint moves to a fresh host without skipping approval or rep
   assert.equal(b.store.catalog(w.id).history(w.id).runs.length, 1);
   assert.equal(b.store.catalog(w.id).historyLog(w.id, "b", done.id).status, "completed");
   await assert.rejects(a.resume(done, true), /changed/);
+});
+
+test("the original Slack buttons still work after a partially approved run moves to another host", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const w = workflow();
+  const approvers = ["ada@example.com", "bob@example.com"];
+  Object.assign(w.steps.find((step) => step.id === "check"), { approvers, requireEveryone: true });
+  const buttons = [];
+  function listen({ store, runner, agent }) {
+    let click;
+    const service = new ApprovalService(store, {
+      provider: "slack",
+      async start(receive) { click = receive; },
+      async notify({ target }, recipients, delivered) {
+        for (const email of recipients) {
+          const address = { channel: email, ts: "1" };
+          buttons.push({ target, address, choice: "approved", identify: async (emails) => emails.find((item) => item === email) });
+          delivered(email, address);
+        }
+        return [];
+      },
+      async update() {},
+      close() {},
+    }, ({ source, approver, ...reply }) => runner.answerCheckpoint({ ...reply, response: "" }, agent, source, approver));
+    runner.onSaved = (run) => service.observe(run);
+    service.start([]);
+    t.after(() => service.close());
+    return async (index) => {
+      await service.idle();
+      let rejection;
+      click({ ...buttons[index], reject: async (text) => { rejection = text; } });
+      await service.idle();
+      await store.drain();
+      return rejection;
+    };
+  }
+  const first = listen(a);
+  const second = listen(b);
+  await a.start(a.store.saveDefinition(w, null));
+  await a.complete();
+  assert.equal(await first(0), undefined);
+  const waiting = a.runner.get("a");
+  assert.deepEqual(waiting.checkpoint.approval.approved, [approvers[0]]);
+  await b.resume(waiting);
+  await until(() => !a.runner.get("a"));
+  assert.match(await first(1), /try the button again/);
+  assert.equal(await second(1), undefined);
+  assert.equal(buttons.length, 2);
+  assert.deepEqual(b.runner.get("b").approvalReceipts.check?.approvedBy, approvers);
+  assert.equal(b.messages.length, 1);
 });
 
 test("lease expiry enables only one confirmed retry and fences late results from the old host", async (t) => {

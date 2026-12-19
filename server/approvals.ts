@@ -103,14 +103,16 @@ export class ApprovalService {
 
   observe(run: StoredRun, restoring = false) {
     const checkpoint = run.status === "awaiting-input" ? run.checkpoint : null;
-    const previous = this.pending.get(run.agentId);
+    const previous = this.pending.get(run.id);
     if (previous) {
       const id = previous.request.target.checkpointId;
-      if (id === checkpoint?.id) return;
-      this.pending.delete(run.agentId);
+      if (id === checkpoint?.id && previous.request.target.agentId === run.agentId) return;
+      this.pending.delete(run.id);
       previous.cancel.abort();
-      const receipt = Object.values(run.approvalReceipts).find((entry) => entry.checkpointId === id);
-      this.enqueue(() => this.channel.update(previous.request, previous.deliveries.map((d) => d.address), outcome(receipt)));
+      if (id !== checkpoint?.id) {
+        const receipt = Object.values(run.approvalReceipts).find((entry) => entry.checkpointId === id);
+        this.enqueue(() => this.channel.update(previous.request, previous.deliveries.map((d) => d.address), outcome(receipt)));
+      }
     }
     if (!checkpoint) return;
     const step = run.workflow.steps.find(({ id }) => id === run.stepId);
@@ -124,7 +126,7 @@ export class ApprovalService {
     };
     const deliveries = checkpoint.deliveries?.filter((d) => d.provider === this.channel.provider) ?? [];
     const cancel = new AbortController();
-    this.pending.set(run.agentId, { request, deliveries, cancel });
+    this.pending.set(run.id, { request, deliveries, cancel });
     // Older first-response checkpoints sent messages without saving addresses. Their buttons still work.
     if (restoring && !checkpoint.deliveries && !checkpoint.approval) return;
     const contacted = new Set([...deliveries.map((d) => d.approver), ...(checkpoint.approval?.approved ?? [])]);
@@ -155,14 +157,20 @@ export class ApprovalService {
   }
 
   private async respond(reply: ApprovalReply) {
-    const { target, address, choice } = reply;
+    const { address, choice } = reply;
+    // A Slack button keeps the original agent ID when the same checkpoint moves.
+    const pending = this.pending.get(reply.target.runId);
+    const target = pending?.request.target.checkpointId === reply.target.checkpointId
+      ? pending.request.target : reply.target;
     const run = this.current(target);
-    const pending = this.pending.get(target.agentId);
     const step = run?.workflow.steps.find(({ id }) => id === run.stepId);
     if (!run || !pending || step?.kind !== "checkpoint" || pending.request.target.checkpointId !== target.checkpointId) {
       const saved = this.store.get(target.agentId);
-      const receipt = saved?.id === target.runId
-        ? Object.values(saved.approvalReceipts).find((entry) => entry.checkpointId === target.checkpointId) : undefined;
+      if (saved?.id !== target.runId) {
+        // A different daemon may own this run. Leave its buttons usable.
+        return reply.reject("This host could not record your answer. If the workflow is still waiting, try the button again.");
+      }
+      const receipt = Object.values(saved.approvalReceipts).find((entry) => entry.checkpointId === target.checkpointId);
       if (!receipt) await this.channel.update(undefined, [address], outcome());
       return;
     }
