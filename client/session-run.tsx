@@ -1,10 +1,10 @@
-import { useAgent, useRpc, type PluginComposerPillItemProps, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
+import { useAgent, useRpc, useSubscription, type PluginComposerPillItemProps, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
 import { ComposerPill, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import { answerCheckpoint, getRun, retryWorkflowDecision, resumeRun, startWorkflow, stopRun } from "../shared/contracts";
-import { isRunning, type RunOptions } from "../shared/run";
+import { answerCheckpoint, getRun, retryWorkflowDecision, resumeRun, runChanged, startWorkflow, stopRun } from "../shared/contracts";
+import { isRunning, type RunOptions, type RunSummary } from "../shared/run";
 import { inputFields, inputFieldText, inputSettings, readInputFields } from "../shared/inputs";
 import { stepTypes, waitsForTurnOnEntry } from "../shared/workflow";
 import { useWorkflows } from "./builder";
@@ -13,21 +13,43 @@ import { InputFrame } from "./input-frame";
 import { SessionCheckpoint, type CheckpointAnswer } from "./checkpoint";
 import { PendingRuns } from "./run-action";
 
-function useSessionRun(hostId: string, agentId: string) {
+function sessionStatus(run: RunSummary) {
+  if (run.handoff === "released") return "Ready for handoff";
+  if (run.handoff === "pausing") return "Preparing handoff";
+  switch (run.status) {
+    case "waiting": return run.waitingForMessage ? "Awaiting message" : "Workflow running";
+    case "judging": return "Workflow running";
+    case "awaiting-input": return run.checkpoint?.approval ? "Needs approval" : "Needs input";
+    case "paused": return "Workflow paused";
+    case "error": return "Workflow error";
+    case "exhausted": return "Limit reached";
+    case "canceled": return "Workflow canceled";
+    case "completed": return "Workflow ended";
+  }
+}
+
+function useSessionRun(hostId: string, agentId: string, disconnected = false) {
   const lookup = useRpc(getRun);
   const queryKey = ["workflow-session-run", hostId, agentId];
   const run = useQuery({
     queryKey,
     queryFn: () => lookup({ agentId }),
-    refetchInterval: ({ state }) => state.data && isRunning(state.data.status) ? 1500 : false,
+    refetchInterval: ({ state }) => state.data && isRunning(state.data.status) ? 1500 : disconnected ? 5000 : false,
   });
   return { run, queryKey };
 }
 
 export function SessionRunPill({ openPopover, host, agentId }: PluginComposerPillItemProps) {
-  const { run: { data } } = useSessionRun(host.id, agentId);
-  const label = data?.resume ? "Resume workflow…" : data && isRunning(data.status) ? "Workflow controls" : "Run workflow";
-  return <ComposerPill icon="Workflow" label={label} onPress={() => openPopover(SessionRun)} />;
+  const queryClient = useQueryClient();
+  const subscription = useSubscription(runChanged, { agentId }, (id) => {
+    void queryClient.invalidateQueries({ queryKey: ["workflow-session-run", host.id, id] });
+  });
+  const { run } = useSessionRun(host.id, agentId, subscription.status !== "live");
+  const current = run.data;
+  const label = run.isError ? "Status unavailable" : run.isPending ? "Checking workflow…"
+    : current ? sessionStatus(current) : "Run workflow";
+  return <ComposerPill icon="Workflow" label={label} title={current ? `${label} · ${current.title}` : label}
+    onPress={() => openPopover(SessionRun)} />;
 }
 
 function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
@@ -75,6 +97,7 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const colors = theme.colors;
   const current = run.data;
   const active = current && isRunning(current.status);
+  const lastDecision = current?.status === "completed" && current.events.findLast((event) => event.outcome);
   const checkpoint = current?.status === "awaiting-input" ? current.checkpoint : null;
   const decisionRetry = current?.decisionRetry;
   const disabled = !available || !run.isSuccess || action.isPending;
@@ -102,14 +125,14 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   if (showPending) return <PendingRuns host={host} theme={theme} close={() => setShowPending(false)} />;
   return <View style={{ maxHeight: 380, backgroundColor: colors.surface0 }}>
     <ScrollView key={workflow?.id ?? current?.status} style={{ flexShrink: 1 }} contentContainerStyle={{ padding: 12, gap: 8 }}>
-    {!workflow && !newRun && <>
-    <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>{resuming ? "Workflow paused" : active ? "Workflow controls" : "Run in this session"}</Text>
-    <Pressable accessibilityRole="button" onPress={() => setShowPending(true)} style={{ paddingVertical: 8 }}>
-      <Text style={{ color: colors.accent }}>Pending workflow actions</Text>
-    </Pressable>
+    {(active || (!workflow && !newRun)) && <>
+    <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>{current ? sessionStatus(current) : "Run in this session"}</Text>
     {current && <View style={{ padding: 10, gap: 4, borderRadius: 6, backgroundColor: colors.surface1 }}>
       <Text style={{ color: colors.foreground, fontWeight: "600" }}>{current.title}</Text>
-      {!paused && <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{current.events.at(-1)?.text ?? current.status}</Text>}
+      {active && <Text style={{ color: colors.foreground }}>Current step · {current.stepTitle || current.stepId}</Text>}
+      {lastDecision && <Text style={{ color: colors.foreground }}>Last decision · {lastDecision.text}</Text>}
+      {!paused && !lastDecision && <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{current.waitingForMessage
+        ? "Send a message in this chat to continue." : current.events.at(-1)?.text ?? current.status}</Text>}
       {paused?.settings ? <Text style={{ color: colors.foreground }}>{paused.settings}</Text> : null}
       {checkpoint && <SessionCheckpoint key={checkpoint.id} checkpoint={checkpoint} colors={colors} inputStyle={inputStyle}
         disabled={action.isPending || (status !== "idle" && status !== "closed")}
@@ -122,6 +145,9 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
         ? "It waits for your next message." : paused.retry ? "It retries unfinished work. Check for changes the agent already made."
         : current.checkpoint ? "It reopens the pending approval." : "It continues the decision with saved evidence."}</Text>}
     </View>}
+    <Pressable accessibilityRole="button" onPress={() => setShowPending(true)} style={{ paddingVertical: 8 }}>
+      <Text style={{ color: colors.accent }}>Pending workflow actions</Text>
+    </Pressable>
     </>}
     {action.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{action.error.message}</Text>}
     {run.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>Could not check the workflow status.</Text>}
@@ -129,6 +155,7 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
       <Text style={{ color: colors.accent }}>Set up a new run</Text>
     </Pressable>}
     {!active && !resuming && <>
+      {current && !workflow && <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600" }}>Start another workflow</Text>}
       {newRun && <Pressable accessibilityRole="button" onPress={() => { setNewRun(false); setWorkflow(undefined); setStepId(""); setChoosingStep(false); setInputDraft({}); }} style={{ paddingVertical: 8 }}>
         <Text style={{ color: colors.accent }}>Back to paused run</Text>
       </Pressable>}

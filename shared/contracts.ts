@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { handoffInput, resumeInput, sharedRunInfoSchema, checkpointReplySchema, historyLogSchema, historyPageSchema, pendingRunsInput, pendingRunsSchema, retryDecisionSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
 import { workflowSchema } from "./workflow.ts";
@@ -45,6 +45,9 @@ export const startWorkflow = defineRpc({
 });
 export const getRun = defineRpc({
   name: "runs.get", input: agentInput, output: runSummarySchema.nullable(),
+});
+export const runChanged = defineSubscription({
+  name: "runs.changed", input: agentInput, event: z.string(),
 });
 export const listPendingRuns = defineRpc({
   name: "runs.pending", input: pendingRunsInput, output: pendingRunsSchema,

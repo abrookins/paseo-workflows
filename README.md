@@ -62,7 +62,7 @@ Preview does not call an agent or judge, contact approvers, or save a run. It wa
 
 ## Run a workflow
 
-1. Open an agent session and select **Run workflow** above the message box.
+1. Open an agent session and select **Run workflow** above the message box. If the button shows a previous run’s status, select it to start another run.
 2. Choose a saved workflow and fill in its required inputs. Use **Change starting step** to enter at a later step.
 3. Check the first step shown above **Start workflow**, then press that button. On a busy agent, the session menu observes the current turn. A Decision or an observing Agent step can wait for your next message.
 
@@ -74,7 +74,9 @@ The Command Center offers **Open Workflows tab** and **Run a workflow on this ag
 
 ### Pause, resume or cancel
 
-In the original session, use **Workflow controls** during a run or **Resume workflow…** when paused. In the editor, select **Run** and choose the same agent. You can also select the run in **History** and choose **Open paused run**.
+The button above the message box shows the workflow status, even with the menu closed. Select **Workflow running** to see the name and current step or to pause the run. **Awaiting message** means the workflow waits for you to send a chat message. Select **Workflow paused** to resume. **Workflow ended** means the run reached an End step. Select it to see the last decision, if there was one.
+
+In the editor, select **Run** and choose the same agent. You can also select the run in **History** and choose **Open paused run**.
 
 - **Pause workflow** interrupts the workflow’s agent turn and saves progress. This includes a pending approval. Earlier versions called this action **Stop workflow**.
 - **Resume workflow** continues the same run with its original workflow version, inputs and completed results. Fix the workspace or credentials first. Check for partial changes and external actions before retrying unfinished work. An observing step waits for your next message. A pending approval still needs an answer.

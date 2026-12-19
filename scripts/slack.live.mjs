@@ -157,6 +157,9 @@ test("a real Paseo daemon waits for both Slack approvals before continuing", { t
     }));
   };
   await page.getByText("0 of 2 approved", { exact: true }).waitFor();
+  await page.goto(session.href);
+  await page.getByRole("button", { name: "Needs approval · Release", exact: true }).click();
+  await page.getByText("0 of 2 approved", { exact: true }).waitFor();
   approve("ADA");
   await page.getByText("1 of 2 approved", { exact: true }).waitFor();
   assert.equal((await run()).status, "awaiting-input");

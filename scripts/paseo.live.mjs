@@ -124,22 +124,31 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   await page.setViewportSize({ width: 430, height: 900 });
   await page.emulateMedia({ colorScheme: "dark" });
   await page.goto(session.href);
+  const observer = await context.newPage();
+  await observer.setViewportSize({ width: 390, height: 720 });
+  await observer.goto(session.href);
+  const pill = (name) => observer.getByRole("button", { name, exact: true }).waitFor({ timeout: 10000 });
+  await pill("Run workflow");
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await page.getByRole("heading", { name: "Run in this session", exact: true }).waitFor();
   await page.getByRole("button", { name: "Choose Synthetic retry integration", exact: true }).click();
   await page.getByRole("button", { name: "Change starting step", exact: true }).click();
   await page.getByRole("button", { name: "Start at Check progress", exact: true }).click();
   await page.getByRole("button", { name: "Start workflow", exact: true }).click();
-  await page.getByText("Observing the agent without sending instructions.", { exact: true }).waitFor();
+  await page.getByText("Send a message in this chat to continue.", { exact: true }).waitFor();
+  await pill("Awaiting message · Synthetic retry integration");
   await page.getByRole("button", { name: "Pause workflow", exact: true }).click();
-  await page.getByText("Workflow paused", { exact: true }).waitFor();
+  await pill("Workflow paused · Synthetic retry integration");
   await page.setViewportSize({ width: 1500, height: 950 });
   await page.goto(session.href);
-  await page.getByRole("button", { name: "Resume workflow…", exact: true }).click();
+  await page.getByRole("button", { name: "Workflow paused · Synthetic retry integration", exact: true }).click();
   await page.getByRole("button", { name: "Set up a new run", exact: true }).click();
   await page.getByRole("button", { name: "Choose Synthetic retry integration", exact: true }).click();
   await page.getByRole("button", { name: "Start workflow", exact: true }).click();
   await page.getByRole("button", { name: "Pause workflow", exact: true }).waitFor();
+  await pill("Workflow running · Synthetic retry integration");
+  await observer.getByText("Workflow running", { exact: true }).waitFor();
+  if (process.env.WORKFLOWS_SCREENSHOT_DIR) await observer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "session-running.png") });
   await page.close();
 
   const runFile = join(state, `run-${createHash("sha256").update(agent.agentId).digest("hex")}.json`);
@@ -148,6 +157,12 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   assert.equal(result.agentId, agent.agentId);
   assert.equal(result.status, "completed", history);
   assert.equal(result.retries.retry, 1);
+  await pill("Workflow ended · Synthetic retry integration");
+  if (process.env.WORKFLOWS_SCREENSHOT_DIR) await observer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "session-ended.png") });
+  await observer.getByRole("button", { name: "Workflow ended · Synthetic retry integration", exact: true }).click();
+  await observer.getByText(/Last decision · Check progress → Pass/).click({ trial: true });
+  if (process.env.WORKFLOWS_SCREENSHOT_DIR) await observer.screenshot({ path: join(process.env.WORKFLOWS_SCREENSHOT_DIR, "session-outcome.png") });
+  await observer.close();
   assert.match(history, /→ Fail[\s\S]+Retry 1 of 1[\s\S]+→ Pass[\s\S]+Workflow complete/);
 
   page = await context.newPage();
@@ -178,7 +193,7 @@ test("Paseo runs workflows and recovers a checkpoint and decision across chats",
   }
 
   await page.goto(session.href);
-  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
+  await page.getByRole("button", { name: "Workflow ended · Synthetic retry integration", exact: true }).click();
   await page.getByRole("button", { name: "Choose Checkpoint recovery", exact: true }).click();
   await page.getByRole("button", { name: "Change starting step", exact: true }).click();
   await page.getByRole("button", { name: "Start at Approve fixture", exact: true }).click();

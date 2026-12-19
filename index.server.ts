@@ -1,5 +1,6 @@
 import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { existsSync, readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -8,7 +9,7 @@ import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring"
 import { canRetryDecision, isRunning, pendingRunAction, pendingRunsInput, runSummarySchema, resumeAction, type ApprovalReceipt } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
 import { draftWorkflowSchema, exampleWorkflow, routes, workflowLayoutSchema, type Workflow } from "./shared/workflow";
-import { requestHandoff, listSharedRuns, resumeRun } from "./shared/contracts";
+import { requestHandoff, listSharedRuns, resumeRun, runChanged } from "./shared/contracts";
 import { RedisBackend, storageConfig } from "./server/redis-store";
 import { WorkspaceStore } from "./server/workspace-store";
 import { apiKey, openai, verifyOpenAIFile } from "./server/openai";
@@ -130,7 +131,20 @@ export default function contribute(server: PluginServerContext) {
     await answer({ ...reply, response: "" }, latestPaseo, source, approver);
   });
   const runner = new Runner(store, judge);
-  runner.onSaved = (run) => approvals.observe(run);
+  const changes = new EventEmitter();
+  runner.onSaved = (run) => {
+    changes.emit(`run:${run.agentId}`);
+    approvals.observe(run);
+  };
+  server.handle(runChanged, ({ agentId }, { push, signal }) => {
+    const key = `run:${agentId}`;
+    const notify = () => void push(agentId).catch((error) => {
+      if (!signal.aborted) console.error("[workflows] Could not notify session.", error);
+    });
+    changes.on(key, notify);
+    signal.addEventListener("abort", () => changes.off(key, notify), { once: true });
+    notify();
+  });
   approvals.start(store.currentRuns());
   let seeded: Promise<unknown> | undefined;
 
@@ -158,8 +172,12 @@ export default function contribute(server: PluginServerContext) {
 
   function summarize(run: NonNullable<ReturnType<Runner["get"]>>) {
     const resume = resumeAction(run);
+    const step = run.workflow.steps.find(({ id }) => id === run.stepId);
     return runSummarySchema.parse({
       ...run, resume: resume && { ...resume, settings: inputSettings(historyValues(run.inputs)) },
+      stepTitle: step?.title || run.stepId,
+      waitingForMessage: run.status === "waiting" && !run.turnId && !run.messageId
+        && (step?.kind === "agent" || step?.kind === "decision"),
       decisionRetry: canRetryDecision(run) ? run.pendingDecision : undefined,
       events: run.events.map(({ judgment, prompt, bindings, outputs, answer, checkpoint, ...event }) => ({
         ...event, checkpoint: checkpoint && { choice: checkpoint.choice, response: checkpoint.response },
