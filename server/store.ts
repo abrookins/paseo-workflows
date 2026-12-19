@@ -171,7 +171,7 @@ export class Store {
       if (!current && !(file.startsWith(prefix) && file.endsWith(".json"))) continue;
       const stored = this.backend.read(file);
       const run = current ? describeRun(storedRunSchema.parse(stored)) : historyRunSchema.parse(stored);
-      if (run.workflowId === workflowId && (current || !entries.has(run.id))) entries.set(run.id, run);
+      if (run.workflowId === workflowId && (current || !entries.has(run.id))) entries.set(run.id, { ...run, current });
     }
     const runs = [...entries.values()].sort((left, right) =>
       (right.startedAt ?? right.updatedAt ?? "").localeCompare(left.startedAt ?? left.updatedAt ?? "")
@@ -206,7 +206,7 @@ export class Store {
           id: randomUUID(), time: new Date().toISOString(), stepId: stored.stepId,
           turnId: stored.turnId ?? undefined, messageId: stored.messageId ?? undefined,
           text: stored.pendingDecision ? "Interrupted by a plugin or daemon restart. Retry the saved decision when ready."
-            : "Interrupted by a plugin or daemon restart. Start a new run when ready.",
+            : "Interrupted by a plugin or daemon restart. Check for partial work before resuming.",
         });
         this.put(stored);
         recovered.push(stored);

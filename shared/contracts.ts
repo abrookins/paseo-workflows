@@ -51,7 +51,7 @@ export const listPendingRuns = defineRpc({
 });
 export const stopRun = defineRpc({
   name: "runs.stop",
-  input: agentInput.extend({ id: z.string().min(1).max(128) }),
+  input: agentInput.extend({ id: z.string().min(1).max(128), cancelAt: z.string().uuid().optional() }),
   output: runSummarySchema,
 });
 export const answerCheckpoint = defineRpc({

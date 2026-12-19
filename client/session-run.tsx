@@ -3,9 +3,9 @@ import { ComposerPill, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import { answerCheckpoint, getRun, retryWorkflowDecision, startWorkflow, stopRun } from "../shared/contracts";
+import { answerCheckpoint, getRun, retryWorkflowDecision, resumeRun, startWorkflow, stopRun } from "../shared/contracts";
 import { isRunning, type RunOptions } from "../shared/run";
-import { inputFields, inputFieldText, readInputFields } from "../shared/inputs";
+import { inputFields, inputFieldText, inputSettings, readInputFields } from "../shared/inputs";
 import { stepTypes, waitsForTurnOnEntry } from "../shared/workflow";
 import { useWorkflows } from "./builder";
 import { InputFrame } from "./input-frame";
@@ -13,8 +13,21 @@ import { InputFrame } from "./input-frame";
 import { SessionCheckpoint, type CheckpointAnswer } from "./checkpoint";
 import { PendingRuns } from "./run-action";
 
-export function SessionRunPill({ openPopover }: PluginComposerPillItemProps) {
-  return <ComposerPill icon="Workflow" label="Run workflow" onPress={() => openPopover(SessionRun)} />;
+function useSessionRun(hostId: string, agentId: string) {
+  const lookup = useRpc(getRun);
+  const queryKey = ["workflow-session-run", hostId, agentId];
+  const run = useQuery({
+    queryKey,
+    queryFn: () => lookup({ agentId }),
+    refetchInterval: ({ state }) => state.data && isRunning(state.data.status) ? 1500 : false,
+  });
+  return { run, queryKey };
+}
+
+export function SessionRunPill({ openPopover, host, agentId }: PluginComposerPillItemProps) {
+  const { run: { data } } = useSessionRun(host.id, agentId);
+  const label = data?.resume ? "Resume workflow…" : data && isRunning(data.status) ? "Workflow controls" : "Run workflow";
+  return <ComposerPill icon="Workflow" label={label} onPress={() => openPopover(SessionRun)} />;
 }
 
 function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
@@ -23,30 +36,38 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const available = running || status === "idle";
   const workflows = useWorkflows(host.id);
   const [workflow, setWorkflow] = useState<NonNullable<typeof workflows.data>[number]>();
+  const [newRun, setNewRun] = useState(false);
   const [showPending, setShowPending] = useState(false);
   const [inputDraft, setInputDraft] = useState<Record<string, string>>({});
-  const lookup = useRpc(getRun);
   const start = useRpc(startWorkflow);
+  const [cancelAt, setCancelAt] = useState<string>();
+  const [confirmed, setConfirmed] = useState("");
+  const [stepId, setStepId] = useState("");
+  const [choosingStep, setChoosingStep] = useState(false);
+  const resume = useRpc(resumeRun);
   const stop = useRpc(stopRun);
   const answer = useRpc(answerCheckpoint);
   const retry = useRpc(retryWorkflowDecision);
   const queryClient = useQueryClient();
-  const queryKey = ["workflow-session-run", host.id, agentId];
-  const run = useQuery({
-    queryKey,
-    queryFn: () => lookup({ agentId }),
-    refetchInterval: ({ state }) => state.data && isRunning(state.data.status) ? 1500 : false,
-  });
+  const { run, queryKey } = useSessionRun(host.id, agentId);
   const action = useMutation({
-    mutationFn: (request: (Pick<RunOptions, "workflowId" | "stepId" | "silent" | "inputs"> & { revision: string }) | { runId: string }
+    mutationFn: (request: (Pick<RunOptions, "workflowId" | "stepId" | "silent" | "inputs"> & { revision: string }) | { runId: string; cancelAt?: string }
+      | { runId: string; workflowId: string; revision: string; confirmRetry: boolean; observe: boolean }
       | { runId: string; turnId: string; stepId: string }
       | ({ runId: string; checkpointId: string } & CheckpointAnswer)) => "checkpointId" in request
         ? answer({ agentId, ...request })
+        : "confirmRetry" in request ? resume({ agentId, ...request })
         : "turnId" in request ? retry({ agentId, ...request })
-          : "runId" in request ? stop({ agentId, id: request.runId }) : start({ agentId, ...request }),
+          : "runId" in request ? stop({ agentId, id: request.runId, cancelAt: request.cancelAt }) : start({ agentId, ...request }),
     onSuccess: async (result) => {
       await queryClient.cancelQueries({ queryKey });
       queryClient.setQueryData(queryKey, result);
+      setWorkflow(undefined);
+      setNewRun(false);
+      setStepId("");
+      setInputDraft({});
+      setConfirmed("");
+      setCancelAt(undefined);
     },
     onError: () => queryClient.invalidateQueries({ queryKey }),
   });
@@ -62,30 +83,55 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const inputStyle = { color: colors.foreground, backgroundColor: colors.surface2, padding: 8, borderRadius: 6, minHeight: 44 };
   const hint = status === null ? "Loading session…" : "This session isn’t ready to run a workflow.";
 
+  const first = workflow?.steps.find((step) => stepId ? step.id === stepId : step.kind === "start");
+  const entryStep = first?.kind === "start" ? workflow?.steps.find(({ id }) => id === first.next) : first;
+  const eventId = current?.events.at(-1)?.id;
+  const observe = workflow && (running || waitsForTurnOnEntry(workflow, first));
+  const settings = inputSettings(inputs);
+  const blocked = disabled || missing || Boolean(inputError);
+  const paused = current?.resume;
+  const cancelButton = eventId && <Pressable accessibilityRole="button" disabled={action.isPending}
+    onPress={() => setCancelAt(eventId)} style={{ paddingVertical: 10 }}>
+    <Text style={{ color: colors.statusDanger, textAlign: "center" }}>Cancel run</Text>
+  </Pressable>;
+  const resuming = paused && !newRun;
+  const resumeDisabled = disabled || running || Boolean(paused?.retry && confirmed !== paused.revision);
+  const footer = { gap: 6, padding: 12, backgroundColor: colors.surface1 };
+  const primary = { padding: 10, minHeight: 44, borderRadius: 6, backgroundColor: colors.accent, justifyContent: "center" as const };
+  const label = { color: colors.surface0, textAlign: "center" as const, fontWeight: "600" as const };
   if (showPending) return <PendingRuns host={host} theme={theme} close={() => setShowPending(false)} />;
-  return <ScrollView style={{ maxHeight: 360, backgroundColor: colors.surface0 }} contentContainerStyle={{ padding: 12, gap: 8 }}>
-    <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>Run in this session</Text>
+  return <View style={{ maxHeight: 380, backgroundColor: colors.surface0 }}>
+    <ScrollView key={workflow?.id ?? current?.status} style={{ flexShrink: 1 }} contentContainerStyle={{ padding: 12, gap: 8 }}>
+    {!workflow && !newRun && <>
+    <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>{resuming ? "Workflow paused" : active ? "Workflow controls" : "Run in this session"}</Text>
     <Pressable accessibilityRole="button" onPress={() => setShowPending(true)} style={{ paddingVertical: 8 }}>
       <Text style={{ color: colors.accent }}>Pending workflow actions</Text>
     </Pressable>
     {current && <View style={{ padding: 10, gap: 4, borderRadius: 6, backgroundColor: colors.surface1 }}>
       <Text style={{ color: colors.foreground, fontWeight: "600" }}>{current.title}</Text>
-      <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{current.events.at(-1)?.text ?? current.status}</Text>
+      {!paused && <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{current.events.at(-1)?.text ?? current.status}</Text>}
+      {paused?.settings ? <Text style={{ color: colors.foreground }}>{paused.settings}</Text> : null}
       {checkpoint && <SessionCheckpoint key={checkpoint.id} checkpoint={checkpoint} colors={colors} inputStyle={inputStyle}
         disabled={action.isPending || (status !== "idle" && status !== "closed")}
         answer={(reply) => action.mutate({ runId: current.id, checkpointId: checkpoint.id, ...reply })} />}
-      {decisionRetry && <Pressable accessibilityRole="button" disabled={action.isPending}
+      {decisionRetry && !paused && <Pressable accessibilityRole="button" disabled={action.isPending}
         onPress={() => action.mutate({ runId: current.id, ...decisionRetry })} style={{ paddingVertical: 8 }}>
         <Text style={{ color: colors.accent }}>Retry decision</Text>
       </Pressable>}
-      {active && <Pressable accessibilityRole="button" accessibilityState={{ disabled: action.isPending }}
-        disabled={action.isPending} onPress={() => action.mutate({ runId: current.id })} style={{ paddingVertical: 8 }}>
-        <Text style={{ color: colors.statusDanger }}>Stop workflow</Text>
-      </Pressable>}
+      {paused && <Text style={{ color: colors.foreground }}>Paused at {paused.step}. Resume uses the original workflow and saved inputs. {paused.observe
+        ? "It waits for your next message." : paused.retry ? "It retries unfinished work. Check for changes the agent already made."
+        : current.checkpoint ? "It reopens the pending approval." : "It continues the decision with saved evidence."}</Text>}
     </View>}
+    </>}
     {action.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{action.error.message}</Text>}
     {run.isError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>Could not check the workflow status.</Text>}
-    {!active && <>
+    {resuming && <Pressable accessibilityRole="button" onPress={() => { setCancelAt(undefined); setNewRun(true); }} style={{ paddingVertical: 8 }}>
+      <Text style={{ color: colors.accent }}>Set up a new run</Text>
+    </Pressable>}
+    {!active && !resuming && <>
+      {newRun && <Pressable accessibilityRole="button" onPress={() => { setNewRun(false); setWorkflow(undefined); setStepId(""); setChoosingStep(false); setInputDraft({}); }} style={{ paddingVertical: 8 }}>
+        <Text style={{ color: colors.accent }}>Back to paused run</Text>
+      </Pressable>}
       <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
         {available ? "Workflow decisions send relevant turn messages and tool status to OpenAI." : hint}
       </Text>
@@ -94,11 +140,13 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
       {workflows.data?.length === 0 && <Text style={{ color: colors.foregroundMuted }}>Save a workflow to run it here.</Text>}
       {workflow && <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", flexShrink: 1 }}>
-          Start at · {workflow.title || workflow.id}{workflow.visibility === "shared" ? " · Shared" : ""}
+          Set up · {workflow.title || workflow.id}{workflow.visibility === "shared" ? " · Shared" : ""}
         </Text>
         <Pressable accessibilityRole="button" disabled={action.isPending} onPress={() => {
           action.reset();
           setWorkflow(undefined);
+          setStepId("");
+          setChoosingStep(false);
           setInputDraft({});
         }} style={{ minHeight: 44, justifyContent: "center" }}>
           <Text style={{ color: colors.accent }}>Change workflow</Text>
@@ -117,28 +165,68 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
             onChangeText={(value) => setInputDraft((previous) => ({ ...previous, [name]: value }))} />
         </View>;
       })}
-      {inputError && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{inputError}</Text>}
-      {(workflow?.steps ?? workflows.data)?.map((entry) => {
+      {workflow && <Pressable accessibilityRole="button" accessibilityState={{ expanded: choosingStep }}
+        onPress={() => setChoosingStep(!choosingStep)} style={{ paddingVertical: 12 }}>
+        <Text style={{ color: colors.accent }}>{choosingStep ? "Hide steps" : "Change starting step"}</Text>
+      </Pressable>}
+      {(!workflow ? workflows.data : choosingStep ? workflow.steps : [])?.map((entry) => {
         const step = "kind" in entry ? entry : undefined;
         const title = (entry.title || (step ? stepTypes[step.kind].label : entry.id)) + ("visibility" in entry && entry.visibility === "shared" ? " · Shared" : "");
-        const waitsForTurn = workflow && waitsForTurnOnEntry(workflow, step);
-        const label = step ? waitsForTurn ? "Wait for turn" : running ? "Observe turn" : "Run now" : "Choose step";
-        const blocked = disabled || Boolean(step && (missing || inputError));
-        return <Pressable key={entry.id} accessibilityRole="button"
-          accessibilityLabel={step ? `Start at ${title} · ${label}` : `Choose ${title}`}
-          accessibilityState={{ disabled: blocked }} disabled={blocked} onPress={() => {
-            if (workflow && step) action.mutate({ workflowId: workflow.id, revision: workflow.revision, stepId: step.id, silent: running && !waitsForTurn, inputs });
+        return <Pressable key={entry.id} accessibilityRole="button" accessibilityLabel={step ? `Start at ${title}` : `Choose ${title}`}
+          disabled={disabled} onPress={() => {
+            if (step) { setStepId(step.id); setChoosingStep(false); }
             else if ("revision" in entry) setWorkflow(entry);
-          }}
-          style={({ pressed }) => ({
+          }} style={({ pressed }) => ({
             flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12,
-            padding: 10, minHeight: 44, borderRadius: 6, opacity: blocked ? 0.55 : 1,
+            padding: 10, minHeight: 44, borderRadius: 6, opacity: disabled ? 0.55 : 1,
             backgroundColor: pressed ? colors.surface2 : colors.surface1,
           })}>
           <Text style={{ color: colors.foreground, flexShrink: 1 }}>{title}</Text>
-          <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>{label}</Text>
+          <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>{step ? "Select" : "Set up"}</Text>
         </Pressable>;
       })}
     </>}
-  </ScrollView>;
+    </ScrollView>
+    {current && !workflow && cancelAt && cancelAt === eventId ? <View style={footer}>
+      <Text accessibilityRole="alert" style={{ color: colors.foreground }}>Cancel “{current.title}” permanently? You can still view history. You cannot resume or undo completed work.</Text>
+      <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+        <Pressable accessibilityRole="button" disabled={action.isPending} onPress={() => setCancelAt(undefined)} style={{ paddingVertical: 12 }}>
+          <Text style={{ color: colors.foreground }}>Go back</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" disabled={action.isPending} onPress={() => action.mutate({ runId: current.id, cancelAt })} style={{ paddingVertical: 12 }}>
+          <Text style={{ color: colors.statusDanger }}>Confirm cancellation</Text>
+        </Pressable>
+      </View>
+    </View> : active && current ? <View style={footer}>
+      <Text style={{ color: colors.foregroundMuted }}>Pause interrupts the agent and saves progress for Resume.</Text>
+      <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+        <Pressable accessibilityRole="button" disabled={action.isPending} onPress={() => action.mutate({ runId: current.id })} style={{ paddingVertical: 10 }}>
+          <Text style={{ color: colors.accent, fontWeight: "600" }}>Pause workflow</Text>
+        </Pressable>
+        {cancelButton}
+      </View>
+    </View> : workflow && first ? <View style={footer}>
+      {paused && <Text style={{ color: colors.foreground }}>A new run replaces the paused run on this agent.</Text>}
+      <Text accessibilityLiveRegion="polite" style={{ color: colors.foregroundMuted }}>{inputError || (missing ? "Fill in the required inputs to start." :
+        observe ? running ? "Observes the current turn." : "Waits for your next message." : `First step · ${entryStep?.title || first.title}`)}</Text>
+      {settings ? <Text numberOfLines={2} style={{ color: colors.foreground }}>{settings}</Text> : null}
+      <Pressable accessibilityRole="button" disabled={blocked} onPress={() => action.mutate({ workflowId: workflow.id,
+        revision: workflow.revision, stepId: first.id, silent: running && !waitsForTurnOnEntry(workflow, first), inputs })}
+        style={[primary, { opacity: blocked ? 0.5 : 1 }]}>
+        <Text style={label}>Start workflow</Text>
+      </Pressable>
+    </View> : resuming && current ? <View style={footer}>
+      {running && <Text style={{ color: colors.foregroundMuted }}>Wait for this agent to become idle to resume.</Text>}
+      {paused.retry && <Pressable accessibilityRole="checkbox" accessibilityState={{ checked: confirmed === paused.revision }}
+        onPress={() => setConfirmed(confirmed === paused.revision ? "" : paused.revision)} style={{ paddingVertical: 6 }}>
+        <Text style={{ color: colors.foreground }}>{confirmed === paused.revision ? "☑" : "☐"} I checked for partial work and external actions.</Text>
+      </Pressable>}
+      <Pressable accessibilityRole="button" disabled={resumeDisabled}
+        onPress={() => action.mutate({ workflowId: current.workflowId, runId: current.id, revision: paused.revision, observe: paused.observe, confirmRetry: paused.retry })}
+        style={[primary, { opacity: resumeDisabled ? 0.5 : 1 }]}>
+        <Text style={label}>Resume workflow</Text>
+      </Pressable>
+      {cancelButton}
+    </View> : null}
+  </View>;
 }

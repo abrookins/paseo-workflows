@@ -76,6 +76,12 @@ export function inputFieldText({ name, defaultValue, kind }: InputField, draft: 
   return kind === "choice" || kind === "json" ? JSON.stringify(defaultValue) : inputText(defaultValue);
 }
 
+// Keep numeric limits and switches visible even when their controls are below the fold.
+export function inputSettings(inputs: InputValues) {
+  const settings = Object.entries(inputs).filter(([, value]) => typeof value === "number" || typeof value === "boolean");
+  return settings.slice(0, 3).map(([name, value]) => `${name} = ${value}`).join(" · ") + (settings.length > 3 ? " …" : "");
+}
+
 export function readInputFields(fields: InputField[], draft: Record<string, string>, typed: boolean) {
   if (!typed) return { inputs: draft, missing: fields.some(({ name, required }) => required && !(Object.hasOwn(draft, name) && draft[name].trim())) };
   const inputs: InputValues = {};

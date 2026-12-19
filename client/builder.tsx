@@ -27,7 +27,7 @@ const incoming = z.discriminatedUnion("type", [
   resumeRun.input.omit({ workflowId: true }).extend({ type: z.literal("run.resume") }),
   z.object({ type: z.literal("run.get"), agentId: z.string().max(128) }),
   z.object({ type: z.literal("run.start"), options: runOptionsSchema }),
-  z.object({ type: z.literal("run.stop"), agentId: z.string().max(128), id: z.string().max(128) }),
+  stopRun.input.extend({ type: z.literal("run.stop") }),
   z.object({ type: z.literal("run.openDelegate"), agentId: z.string().uuid() }),
   answerCheckpoint.input.extend({ type: z.literal("run.checkpoint") }),
   retryWorkflowDecision.input.extend({ type: z.literal("run.retry-decision") }),
@@ -223,11 +223,14 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
               id: agent.id, label: agent.title || agent.id, running: agent.status === "running",
               location: agentLocation(agent.cwd, project.checkout.currentBranch),
             }));
-            frame.current?.postMessage({ type: "run.agents", agents });
+            const saved = baseline.current;
+            const recent = saved && saved.visibility !== "shared" && await listHistory({ workflowId: saved.id }).catch(() => null);
+            const paused = recent && recent.runs.find((run) => run.current && run.status === "paused" && agents.some((a) => a.id === run.agentId));
+            frame.current?.postMessage({ type: "run.agents", agents, pausedAgent: paused ? paused.agentId : undefined });
             return;
           }
           if (data.type === "run.shared" || data.type === "run.resume") {
-            if (baseline.current?.visibility !== "shared") throw new Error("Save a shared workflow first.");
+            if (!baseline.current || (data.type === "run.shared" && baseline.current.visibility !== "shared")) throw new Error("Save the workflow first.");
             const workflowId = baseline.current.id;
             if (data.type === "run.shared") {
               frame.current?.postMessage({ type: "run.shared.list", runs: await listShared({ workflowId }) });
@@ -247,7 +250,7 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
             : data.type === "run.handoff" ? await handoff(requestHandoff.input.parse(data))
             : data.type === "run.checkpoint" ? await answer(answerCheckpoint.input.parse(data))
               : data.type === "run.retry-decision" ? await retry(retryWorkflowDecision.input.parse(data))
-              : await stop({ agentId: data.agentId, id: data.id });
+              : await stop(stopRun.input.parse(data));
           frame.current?.postMessage({ type: "run.result", agentId: data.agentId, run: result, action: data.type !== "run.get" });
         } catch (failure) {
           frame.current?.postMessage({ type: "run.error", error: errorText(failure), action: data.type !== "run.get" && data.type !== "run.shared" });

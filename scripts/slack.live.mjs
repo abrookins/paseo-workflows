@@ -125,7 +125,7 @@ test("a real Paseo daemon waits for both Slack approvals before continuing", { t
   await page.goto(session.href);
   await page.getByRole("button", { name: "Run workflow", exact: true }).click();
   await page.getByRole("button", { name: "Choose Release", exact: true }).click();
-  await page.getByRole("button", { name: "Start at Start · Run now", exact: true }).click();
+  await page.getByRole("button", { name: "Start workflow", exact: true }).click();
 
   const runFile = join(state, `run-${createHash("sha256").update(agent.agentId).digest("hex")}.json`);
   const until = async (ready, what) => {

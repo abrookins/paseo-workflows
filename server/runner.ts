@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { canRetryDecision, isRunning, providerNames, type ApprovalReceipt, type checkpointReplySchema, type retryDecisionSchema, type DelegatedTask, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
 import { preflight, renderText } from "../shared/authoring.ts";
@@ -8,7 +9,7 @@ import { evaluateVote, openCheckpoint } from "./approval-policy.ts";
 import { validateCheckpointInputs, validateInputs, validateStepSchemas } from "./inputs.ts";
 import { readOutputs, withOutputs } from "./outputs.ts";
 import type { Judge } from "./openai.ts";
-import { hasActiveDelegates, needsRecovery, type resumeInput, type handoffInput } from "../shared/run.ts";
+import { hasActiveDelegates, needsRecovery, resumeAction, type resumeInput, type handoffInput } from "../shared/run.ts";
 import type { WorkspaceStore } from "./workspace-store.ts";
 import type { Store } from "./store.ts";
 import type { z } from "zod";
@@ -16,6 +17,8 @@ import type { z } from "zod";
 export interface AgentPort {
   snapshot(): Promise<{ turnId: string | null; blocked: boolean; title?: string; workspace?: string }>;
   steer?(text: string): Promise<void>;
+  interrupt?(turnId: string): Promise<void>;
+  withdraw?(messageId: string): Promise<"withdrawn" | "not_found" | "already_dispatching">;
   latestTurn(): Promise<Turn | null>;
   send(text: string, messageId: string): Promise<void>;
   launchDelegate?(request: { agentId: string; messageId: string; title: string; text: string; signal: AbortSignal }): Promise<void>;
@@ -47,11 +50,52 @@ export class Runner {
 
   get(agentId: string) { return this.store.get(agentId); }
 
-  stop(agentId: string, id: string) {
+  stop(agentId: string, id: string, cancelAt?: string) {
     const run = this.get(agentId);
     if (run?.id !== id) throw new Error("That workflow run is no longer current.");
-    if (isRunning(run.status)) this.finish(run, "stopped", "Stopped by request.");
+    if (cancelAt) {
+      if (run.events.at(-1)?.id !== cancelAt || (!isRunning(run.status) && run.status !== "paused")) {
+        throw new Error("This run changed. Check its status before canceling.");
+      }
+      run.localPrompt = undefined;
+      this.finish(run, "canceled", "Run canceled. History is available, but this run cannot resume.");
+    } else if (isRunning(run.status)) {
+      run.status = "paused";
+      run.handoff = undefined;
+      if (run.shared) run.shared.pauseId = undefined;
+      this.save(run, "Paused by request.");
+      this.underway.get(run.id)?.abort();
+    }
     return run;
+  }
+
+  async stopWork(run: StoredRun, agent: AgentPort) {
+    await this.store.sync?.(run);
+    const children = this.stopDelegates(run, agent);
+    try {
+      if (!run.messageId && !run.turnId) return;
+      const queue = run.messageId && await agent.withdraw?.(run.messageId).catch(() => "unknown");
+      if (queue === "withdrawn") return;
+      // A dequeued message may need a moment to appear in the active timeline.
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const { turnId } = await agent.snapshot();
+        if (!turnId && (!queue || queue === "not_found")) return;
+        if (turnId && (!run.turnId || run.turnId === turnId)) {
+          const turn = run.messageId ? await agent.latestTurn() : null;
+          if (!run.messageId || (turn?.id === turnId && belongsToPrompt(turn, run.messageId))) {
+            await agent.interrupt?.(turnId);
+            return;
+          }
+        }
+        if (queue !== "already_dispatching") break;
+        await delay(150);
+      }
+      throw new Error("Could not match the active turn to this workflow. Check the agent in Paseo.");
+    } finally {
+      if ((await children).some((result) => result.status === "rejected")) {
+        throw new Error("A delegated agent could not be stopped. Check its session in Paseo.");
+      }
+    }
   }
 
   async checkpoint(agentId: string, pauseId: string, progress: string) {
@@ -110,6 +154,26 @@ export class Runner {
   }
 
   async resume(input: z.output<typeof resumeInput>, agent: AgentPort) {
+    const local = this.get(input.agentId);
+    if (local && !local.shared && local.id === input.runId) {
+      const action = resumeAction(local);
+      if (!action || action.revision !== input.revision || input.workflowId !== local.workflowId) {
+        throw new Error("This run is no longer available to resume.");
+      }
+      if (action.retry && !input.confirmRetry) throw new Error("Check for unfinished work before retrying this step.");
+      if (input.instructions || Boolean(input.observe) !== action.observe) throw new Error("Reopen the paused run before resuming.");
+      if (local.pendingDecision) {
+        return this.retryDecision({ ...input, stepId: local.stepId, turnId: local.pendingDecision.turnId }, agent);
+      }
+      if (hasActiveDelegates(local) && !agent.launchDelegate) throw new Error("This agent cannot run delegated work.");
+      const snapshot = await agent.snapshot();
+      if (snapshot.blocked || snapshot.turnId) throw new Error("Wait for this agent to become idle before resuming.");
+      const current = this.get(input.agentId);
+      if (!current || current.id !== local.id || resumeAction(current)?.revision !== action.revision || this.shutdown.signal.aborted) {
+        throw new Error("This run changed. Reopen it before resuming.");
+      }
+      return this.continueRun(current, input, agent, "Resumed on this agent.");
+    }
     if (!this.store.load || !this.store.bind) throw new Error("Shared workflows require Redis.");
     const { run, raw } = await this.store.load(input.workflowId, input.runId, input.revision);
     if (!run.shared?.cursor) throw new Error("This run cannot be resumed.");
@@ -137,12 +201,20 @@ export class Runner {
     run.shared.continuing = true;
     run.agentId = input.agentId;
     run.agentTitle = snapshot.title;
+    this.store.bind(run, raw);
+    return this.continueRun(run, input, agent, `Resumed from ${from} on ${snapshot.title || input.agentId}.`);
+  }
+
+  private async continueRun(run: StoredRun, input: z.output<typeof resumeInput>, agent: AgentPort, message: string) {
+    if (run.status === "paused" && run.checkpoint) {
+      // Pause closed the old buttons. Keep votes and ask only the remaining approvers.
+      run.checkpoint.id = randomUUID();
+      run.checkpoint.deliveries = [];
+    }
     run.turnId = run.messageId = run.lastJudgedTurn = null;
     run.status = run.checkpoint && !hasActiveDelegates(run) ? "awaiting-input" : "judging";
-    this.store.bind(run, raw);
-    this.save(run, `Resumed from ${from} on ${snapshot.title || input.agentId}.`);
-    await this.store.sync!(run);
-    // Moving a pending checkpoint never answers it or changes its identity.
+    this.save(run, message);
+    if (run.shared) await this.store.sync!(run);
     if (run.status === "awaiting-input") return run;
     for (const [key, task] of Object.entries(run.delegates)) {
       if (task.status !== "running") continue;
@@ -161,18 +233,16 @@ export class Runner {
     if (run.checkpoint) {
       run.status = "awaiting-input";
       this.save(run, "Waiting for your decision.");
-      await this.store.sync!(run);
     } else if (input.observe) {
       await this.observe(run, agent, run.nextStep, null);
-      await this.store.sync!(run);
-    } else if (run.shared.prompt || input.instructions) {
+    } else if (run.shared?.prompt || run.localPrompt || input.instructions) {
       const step = run.workflow.steps.find((item) => item.id === run.stepId);
-      const text = run.shared.prompt ?? withOutputs(input.instructions!, step?.kind === "agent" ? step : undefined);
+      const text = run.shared?.prompt ?? run.localPrompt ?? withOutputs(input.instructions!, step?.kind === "agent" ? step : undefined);
       await this.send(run, agent, run.nextStep, text, { prompt: redactForRun(run)(text) });
-      await this.store.sync!(run);
     } else {
-      await this.advance(run, run.shared.cursor, agent, undefined, run.shared.silent);
+      await this.advance(run, run.shared?.cursor ?? run.stepId, agent, undefined, run.shared?.silent);
     }
+    if (run.shared) await this.store.sync!(run);
     return this.get(run.agentId) ?? run;
   }
 
@@ -370,6 +440,7 @@ export class Runner {
         outputs = historyValues(run.results[step.id], redactForRun(run));
       }
       if (!run.objective) run.objective = initialObjective(turn, redactForRun(run));
+      run.localPrompt = undefined;
       if (run.shared) {
         run.shared.prompt = run.shared.recovery = run.shared.pauseId = undefined;
         run.shared.lastAnswer = transcript().answer;
@@ -408,7 +479,7 @@ export class Runner {
   }
 
   async stopDelegates(run: StoredRun, agent: AgentPort) {
-    await Promise.allSettled(Object.values(run.delegates)
+    return Promise.allSettled(Object.values(run.delegates)
       .filter((task) => task.status === "running")
       .map((task) => agent.stopDelegate?.(task.agentId)));
   }
@@ -417,7 +488,7 @@ export class Runner {
     child: AgentPort, owner: AgentPort) {
     const initial = this.get(ownerId);
     const match = initial && Object.entries(initial.delegates).find(([, task]) => task.agentId === childId && task.status === "running");
-    if (!initial || !match || this.shutdown.signal.aborted) return;
+    if (!initial || !isRunning(initial.status) || !match || this.shutdown.signal.aborted) return;
     const [key, task] = match;
     const stepId = delegateStepId(key);
     const step = initial.workflow.steps.find((candidate) => candidate.id === stepId);
@@ -430,7 +501,7 @@ export class Runner {
     const outputs = result && "values" in result ? result.values : undefined;
     const run = this.get(ownerId);
     const current = run?.delegates[key];
-    if (!run || run.id !== initial.id || current?.agentId !== childId || current.status !== "running" || this.shutdown.signal.aborted) return;
+    if (!run || !isRunning(run.status) || run.id !== initial.id || current?.agentId !== childId || current.status !== "running" || this.shutdown.signal.aborted) return;
     const status = outputs ? "completed" : "failed";
     const redact = historyRedactor([run.inputs, ...Object.values(run.results), outputs ?? {}]);
     const validationError = step.outputSchema && result && "error" in result ? redact(result.error) : undefined;
@@ -480,7 +551,7 @@ export class Runner {
       });
     } catch (error) {
       const live = this.get(run.agentId);
-      if (live?.id === run.id && live.delegates[key]?.status === "running") {
+      if (live?.id === run.id && isRunning(live.status) && live.delegates[key]?.agentId === task.agentId && live.delegates[key].status === "running") {
         const reason = error instanceof Error ? redactForRun(live)(error.message) : "Agent launch failed.";
         this.save(live, `Could not start delegate "${step.title}". ${reason}`, details, [key, { ...task, status: "failed" }]);
       }
@@ -688,7 +759,7 @@ export class Runner {
             return;
           }
           case "decision": {
-            const savedEvidence = run.shared?.evidence;
+            const savedEvidence = run.pendingDecision?.evidence ?? run.shared?.evidence;
             if (!turn && !savedEvidence) {
               const snapshot = observed === undefined ? await agent.snapshot() : { turnId: observed };
               if (this.current(run)) await this.observe(run, agent, step.id, snapshot.turnId);
@@ -792,6 +863,7 @@ export class Runner {
     const messageId = randomUUID();
     const stepTitle = run.workflow.steps.find(({ id }) => id === run.stepId)?.title.trim() || run.stepId;
     const heading = `${run.title} · ${stepTitle}\n\n`;
+    if (!run.shared) run.localPrompt = text;
     if (run.shared) {
       const previous = run.shared.recovery;
       run.shared.prompt = text;

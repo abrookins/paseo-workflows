@@ -476,7 +476,7 @@ test("an intentional handoff releases after the current step and preserves the p
   assert.equal((await b.complete("Ready.")).status, "completed");
 });
 
-test("closing the agent pauses a shared run while Stop permanently ends it", async (t) => {
+test("both closing the agent and stopping allow a shared run to resume", async (t) => {
   const prefix = isolatedPrefix(t);
   const a = await host(t, prefix, "a");
   const b = await host(t, prefix, "b");
@@ -490,8 +490,19 @@ test("closing the agent pauses a shared run while Stop permanently ends it", asy
   assert.equal(b.messages.length, 1);
   const stopped = b.runner.stop("b", start.id);
   await b.store.sync(stopped);
-  assert.deepEqual(await b.store.listShared(w.id), []);
-  await assert.rejects(a.resume(stopped, true), /changed/);
+  const [item] = await b.store.listShared(w.id);
+  assert.equal(item.status, "paused");
+  assert.equal(item.available, true);
+  await assert.rejects(a.resume(stopped), /unfinished work/);
+  const resumed = await a.resume(stopped, true);
+  assert.equal(resumed.id, start.id);
+  assert.equal(resumed.status, "waiting");
+  await assert.rejects(b.resume(stopped, true), /changed|active/);
+  const canceled = a.runner.stop("a", resumed.id, resumed.events.at(-1).id);
+  await a.store.sync(canceled);
+  assert.equal(canceled.status, "canceled");
+  assert.deepEqual(await a.store.listShared(w.id), []);
+  await assert.rejects(b.resume(canceled, true), /changed/);
 });
 
 test("a restarted host can judge saved evidence without the original agent or conversation", async (t) => {

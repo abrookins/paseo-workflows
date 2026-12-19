@@ -52,21 +52,39 @@ Turn on **Run items in parallel** to give each item its own child agent. Connect
 
 ### Preview a workflow
 
-Select **Preview** to try routes before running them. Pick a starting step, simulate the end of a turn, and choose the outcomes and checkpoint answers you want to test. Preview uses simulated turns and decisions.
+Use **Preview** to check where a choice leads before you run a workflow. Select a starting step and click **Start preview**. The graph highlights the current step.
+
+- At an agent step, choose **Simulate reply** to move on as if the agent had replied.
+- At a decision, pick an outcome. At a checkpoint, try approving or declining. Use **Back** to explore a different path.
+- Review **Path so far** to see which steps ran in the simulation. **Reset preview** clears the path.
+
+Preview does not call an agent or judge, contact approvers, or save a run. It walks a sequential list once and simulates delegated work. Use a real run to test the actual prompts, results and integrations.
 
 ## Run a workflow
 
 1. Open an agent session and select **Run workflow** above the message box.
-2. Choose a saved workflow and fill in its inputs. Pick **Start** for the full workflow or choose a later step as the entry point.
-3. Choose **Run now** to begin immediately. Use **Observe turn** to attach to a turn already in progress. A Decision or an observing Agent step can also wait for the next turn.
+2. Choose a saved workflow and fill in its required inputs. Use **Change starting step** to enter at a later step.
+3. Check the first step shown above **Start workflow**, then press that button. On a busy agent, the session menu observes the current turn. A Decision or an observing Agent step can wait for your next message.
+
+In the editor, **Run** opens setup. Choose an agent, fill in the inputs and press **Start workflow** at the bottom of the panel.
 
 Use `/workflows <name or ID>` to open the builder from a workspace. Use `/workflow-run <name or ID>` to open run setup for the current agent. The run panel lets you choose **Start at**, **Start silently**, and **Include shell output excerpts**. A silent start on an idle agent waits for the next turn.
 
 The Command Center offers **Open Workflows tab** and **Run a workflow on this agent**. Both actions have configurable keyboard shortcuts.
 
+### Pause, resume or cancel
+
+In the original session, use **Workflow controls** during a run or **Resume workflow…** when paused. In the editor, select **Run** and choose the same agent. You can also select the run in **History** and choose **Open paused run**.
+
+- **Pause workflow** interrupts the workflow’s agent turn and saves progress. This includes a pending approval. Earlier versions called this action **Stop workflow**.
+- **Resume workflow** continues the same run with its original workflow version, inputs and completed results. Fix the workspace or credentials first. Check for partial changes and external actions before retrying unfinished work. An observing step waits for your next message. A pending approval still needs an answer.
+- **Cancel run** asks for confirmation, ends the run permanently and keeps its history. It does not undo work the agent already did.
+
+A private run can resume on its original agent until you start another run there. To use a changed workflow definition or different inputs, start a new run. Shared runs can also resume on another host as described below.
+
 ### Answer a checkpoint or retry a decision
 
-Open **Run workflow** → **Pending workflow actions** in any Paseo chat on the same host. Select the waiting run and read the checkpoint before choosing **Approve and continue** or **Decline**. The workflow continues in the original agent session.
+In any chat on the same host, open the workflow control above the message box and select **Pending workflow actions**. Select the waiting run and read the checkpoint before choosing **Approve and continue** or **Decline**. The workflow continues in the original agent session.
 
 If an approval route needs the judge and Workflows cannot load its credential, the checkpoint stays pending. Restore the credential and answer the checkpoint again. If a judge request fails after the agent finishes its work, use **Retry decision** to reuse the saved evidence without repeating that work. The original completed turn must still be the agent’s latest turn.
 
@@ -176,7 +194,7 @@ The run keeps its ID, original definition, inputs, structured results, approvals
 
 ### Recover from interruption
 
-A host renews its 30-second lease every 10 seconds. If the daemon dies, wait for the lease to expire and refresh the Run panel. Closing an agent can release the run sooner. **Stop workflow** ends a run permanently.
+A host renews its 30-second lease every 10 seconds. If the daemon dies, wait for the lease to expire and refresh the Run panel. Closing an agent can release the run sooner. A paused run remains available until it resumes or you cancel it.
 
 Review partial work before confirming a retry. Redis rejects stale writes after a takeover, but an earlier agent or child may already have performed external actions. Check those actions before retrying unfinished tasks. There is no automatic dispatch or replay.
 

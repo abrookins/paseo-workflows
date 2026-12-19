@@ -5,14 +5,15 @@ import { join } from "node:path";
 import { z } from "zod";
 import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listPendingRuns, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, searchApprovers, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
 import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring";
-import { canRetryDecision, pendingRunAction, pendingRunsInput, runSummarySchema, type ApprovalReceipt } from "./shared/run";
+import { canRetryDecision, isRunning, pendingRunAction, pendingRunsInput, runSummarySchema, resumeAction, type ApprovalReceipt } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
 import { draftWorkflowSchema, exampleWorkflow, routes, workflowLayoutSchema, type Workflow } from "./shared/workflow";
 import { requestHandoff, listSharedRuns, resumeRun } from "./shared/contracts";
 import { RedisBackend, storageConfig } from "./server/redis-store";
 import { WorkspaceStore } from "./server/workspace-store";
 import { apiKey, openai, verifyOpenAIFile } from "./server/openai";
-import { scrub } from "./server/evidence";
+import { inputSettings } from "./shared/inputs";
+import { historyValues, scrub } from "./server/evidence";
 import { validateWorkflowSchemas } from "./server/inputs";
 import { Runner, type AgentPort } from "./server/runner";
 import { simulate, simulationSchema } from "./server/simulate";
@@ -62,6 +63,17 @@ function agentPort(paseo: Paseo, agentId: string): AgentPort {
     },
     steer(text) {
       return agent.send(text, { activeTurnBehavior: "steer" });
+    },
+    async withdraw(messageId) {
+      const result = await agent.queue.withdraw(messageId);
+      return result.withdrawn ? "withdrawn" : result.reason;
+    },
+    async interrupt(turnId) {
+      // The plugin SDK exposes reload as the non-archiving way to interrupt a turn.
+      await agent.refresh();
+      if (agent.activeTurn?.turnId !== turnId) return;
+      const refreshed = await agent.reload();
+      if (!refreshed || refreshed.agent.activeTurn?.turnId === turnId) throw new Error("The agent is still working. Stop its turn in Paseo.");
     },
     async launchDelegate({ agentId: childId, messageId, title, text, signal }) {
       const source = (await agent.refresh())?.agent;
@@ -145,8 +157,10 @@ export default function contribute(server: PluginServerContext) {
   }
 
   function summarize(run: NonNullable<ReturnType<Runner["get"]>>) {
+    const resume = resumeAction(run);
     return runSummarySchema.parse({
-      ...run, decisionRetry: canRetryDecision(run) ? run.pendingDecision : undefined,
+      ...run, resume: resume && { ...resume, settings: inputSettings(historyValues(run.inputs)) },
+      decisionRetry: canRetryDecision(run) ? run.pendingDecision : undefined,
       events: run.events.map(({ judgment, prompt, bindings, outputs, answer, checkpoint, ...event }) => ({
         ...event, checkpoint: checkpoint && { choice: checkpoint.choice, response: checkpoint.response },
       })),
@@ -255,15 +269,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(answerCheckpoint, (input, { paseo }) => answer(input, paseo, "paseo-client"));
   server.handle(retryWorkflowDecision, async (input, { paseo }) =>
     summarize(await runner.retryDecision(input, agentPort(paseo, input.agentId))));
-  server.handle(stopRun, async ({ agentId, id }, { paseo }) => {
+  server.handle(stopRun, async ({ agentId, id, cancelAt }, { paseo }) => {
     await ready;
-    const run = runner.stop(agentId, id);
-    await store.sync(run);
-    if (run.status === "stopped" && run.messageId) {
-      // Only withdraw this workflow's message if a concurrent user turn left it queued.
-      await paseo.agents.ref(agentId).queue.withdraw(run.messageId).catch(() => undefined);
-    }
-    if (run.status === "stopped") await runner.stopDelegates(run, agentPort(paseo, agentId));
+    const previous = runner.get(agentId);
+    const run = runner.stop(agentId, id, cancelAt);
+    if (previous && isRunning(previous.status)) await runner.stopWork(run, agentPort(paseo, agentId));
+    else await store.sync(run);
     return summarize(run);
   });
 
